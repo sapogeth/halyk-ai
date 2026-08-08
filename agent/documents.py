@@ -1,0 +1,737 @@
+"""PDF extraction via pdf-inspector + document indexing."""
+from __future__ import annotations
+
+import json
+import re
+import sys
+import warnings
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+import pdf_inspector
+
+# Scenario-prefixed txn ids: TXN-P1-0039, TXN-T2-0001, TXN-B4-0026, …
+# Middle token must start with a letter so noise rows like TXN-9001-0036 are ignored.
+TXN_RE = re.compile(r"TXN-([A-Za-z][A-Za-z0-9]*)-(\d+)")
+TXN_ID_RE = re.compile(r"TXN-[A-Za-z][A-Za-z0-9]*-\d+")
+ACC_RE = re.compile(r"ACC-\d{4}")
+OWNERSHIP_RE = re.compile(
+    r"\|([^|]+)\|([0-9]+(?:\.[0-9]+)?)%\s*\|",
+)
+THRESHOLD_RE = re.compile(
+    r"([0-9]+(?:\.[0-9]+)?)%\s+и более",
+)
+
+# Interim / non-final auditor language (RU + EN)
+_INTERIM_MARKERS = (
+    "не являются окончательными",
+    "не является окончательн",
+    "поставленные на промежуточном этапе",
+    "промежуточная ведомость",
+    "промежуточной ведомости",
+    "предварительные вопросы",
+    "предварительную позицию",
+    "draft working paper",
+    "interim worksheet",
+    "interim findings",
+    "for discussion only",
+)
+
+
+def is_interim_auditor_text(text: str) -> bool:
+    """True when the auditor note is explicitly non-final / interim.
+
+    Final AUP reports often *mention* interim stages they replace — those must
+    NOT be treated as interim. Prefer explicit final-override language.
+    """
+    if not text:
+        return False
+    low = text.lower()
+    head = low[:2000]
+
+    # Negated "final position" banners on interim drafts (often line-broken):
+    # "НЕ\n\n## ЯВЛЯЕТСЯ ОКОНЧАТЕЛЬНОЙ ПОЗИЦИЕЙ"
+    negated_final = bool(
+        re.search(
+            r"не\s*(?:\n|#|\*|\s)*является\s+окончательн\w*\s+позици",
+            low,
+        )
+    )
+
+    # Strong final signals win — unless explicitly negated on an interim draft
+    if not negated_final:
+        if "выводы по классификации" in low and (
+            "согласованных процедур" in low or "agreed-upon" in low
+        ):
+            # Interim sheets use "предварительные вопросы", not "выводы"
+            if "предварительн" not in head and "промежуточная ведомость" not in head:
+                return False
+        if re.search(r"(?<!не\s)являются окончательной позицией", low) or (
+            "окончательной позицией аудитора" in low and not negated_final
+        ):
+            if "промежуточная ведомость" not in head and "предварительн" not in head:
+                return False
+        if "заменяет любые промежуточные" in low:
+            return False
+
+    # Explicit non-final self-description
+    if any(m in low for m in _INTERIM_MARKERS):
+        return True
+    if negated_final:
+        return True
+    if "промежуточн" in head and ("ведомост" in head or "рабочий документ" in head):
+        # Finals that only narrate interim+closing stages in scope
+        if "завершающего" in head and "окончательн" in low and "ведомость" not in head:
+            return False
+        return True
+    if "ведомость содержит вопросы по классификации" in low:
+        return True
+    if ("not final" in low or "non-final" in low or "preliminary findings" in low) and any(
+        k in low for k in ("auditor", "аудитор", "ведомост", "worksheet", "working paper", "классификац")
+    ):
+        return True
+    return False
+
+
+def _classify_kind(doc: Document) -> str:
+    t = doc.markdown
+    head = t[:1200]
+    low = t.lower()
+    if "ДОГОВОР БАНКОВСКОГО ЗАЙМА" in t or "loan agreement" in low[:400]:
+        return "loan"
+    if "Досье «Знай своего клиента»" in t or "Досье «Знай своего клиента» (KYC)" in t:
+        return "kyc"
+    if ("Знай своего клиента" in t or "know your customer" in low) and "ACC-" in t:
+        return "kyc"
+
+    # Interim self-description first (before AUP keyword match — drafts cite the AUP title)
+    if is_interim_auditor_text(t) and (
+        "классификац" in low
+        or "ведомост" in low
+        or "worksheet" in low
+        or "переклассифицир" in low
+        or "предварительн" in low
+        or "промежуточн" in low
+    ):
+        return "auditor_interim"
+
+    # AUP / final classification reports
+    if ("отчёт о выполнении согласованных процедур" in low or "agreed-upon procedures" in low) and (
+        "классификац" in low or "выводы по классификации" in low
+    ):
+        return "auditor_aup"
+    if "отчёте о выполнении согласованных процедур" in t and "Выводы по классификации" in t:
+        return "auditor_aup"
+
+    if "ДОПОЛНЕНИЕ О СОБЛЮДЕНИИ КОВЕНАНТОВ" in t or "Примечания к финансовой отчётности" in t:
+        if "Audit" in head or "аудитор" in low or "Auditor" in head:
+            return "auditor_final"
+    return "other"
+
+
+@dataclass
+class Document:
+    path: Path
+    markdown: str
+    pdf_type: str
+    accounts: list[str] = field(default_factory=list)
+    obsolete: bool = False
+    kind: str = "other"  # loan, kyc, auditor_final, auditor_interim, noise, company
+
+
+@dataclass
+class CovenantSpec:
+    clause: str
+    text: str
+    limit: Optional[float] = None
+    direction: str = "max"  # max | min
+    metric: str = "unknown"
+    springing_trigger: Optional[float] = None  # $ threshold that activates the test
+
+
+@dataclass
+class BorrowerPack:
+    scenario_id: str
+    account_id: str
+    company: str = ""
+    loan_text: str = ""
+    covenants: dict[str, CovenantSpec] = field(default_factory=dict)
+    kyc_text: str = ""
+    related_parties: list[str] = field(default_factory=list)
+    ownership_threshold: float = 20.0
+    unrestricted_subs: list[str] = field(default_factory=list)
+    auditor_final: str = ""
+    auditor_interim: str = ""
+    group_text: str = ""
+    group_capex_usd: Optional[float] = None
+    docs: list[Document] = field(default_factory=list)
+
+
+def _extract_one(pdf: Path) -> tuple[str, str]:
+    result = pdf_inspector.process_pdf(str(pdf))
+    return (result.markdown or ""), getattr(result, "pdf_type", "unknown") or "unknown"
+
+
+def extract_pdfs(docs_dir: Path, cache_dir: Path) -> tuple[list[Document], int]:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    index_path = cache_dir / "extract_index.json"
+    docs: list[Document] = []
+    index = []
+    empty_count = 0
+    pdfs = sorted(docs_dir.glob("*.pdf"))
+    total = len(pdfs)
+    for i, pdf in enumerate(pdfs, 1):
+        print(f"PDF extract {i}/{total}: {pdf.name}", file=sys.stderr, flush=True)
+        md_path = cache_dir / f"{pdf.stem}.md"
+        meta_path = cache_dir / f"{pdf.stem}.meta.json"
+        from_cache = False
+        if md_path.exists() and meta_path.exists():
+            md = md_path.read_text(encoding="utf-8")
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            pdf_type = meta.get("pdf_type", "unknown")
+            from_cache = True
+            # Empty cache is NOT success forever — re-extract once.
+            if not md.strip():
+                warnings.warn(
+                    f"Empty cached extract for {pdf.name}; re-extracting",
+                    stacklevel=2,
+                )
+                md, pdf_type = _extract_one(pdf)
+                md_path.write_text(md, encoding="utf-8")
+                meta_path.write_text(
+                    json.dumps(
+                        {"pdf_type": pdf_type, "chars": len(md), "empty": not bool(md.strip())},
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                from_cache = False
+        else:
+            md, pdf_type = _extract_one(pdf)
+            md_path.write_text(md, encoding="utf-8")
+            meta_path.write_text(
+                json.dumps(
+                    {"pdf_type": pdf_type, "chars": len(md), "empty": not bool(md.strip())},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+        if not md.strip():
+            empty_count += 1
+            warnings.warn(
+                f"EMPTY PDF EXTRACT: {pdf.name} (pdf_type={pdf_type}). "
+                f"Scanned/image-only PDFs have no OCR path yet — content invisible. "
+                f"TODO: optional OCR fallback (tesseract/ocrmypdf) when available.",
+                stacklevel=2,
+            )
+
+        doc = Document(
+            path=pdf,
+            markdown=md,
+            pdf_type=pdf_type,
+            accounts=sorted(set(ACC_RE.findall(md))),
+            obsolete="НЕДЕЙСТВУЮЩАЯ" in md[:800] or "OBSOLETE" in md[:800].upper(),
+        )
+        doc.kind = _classify_kind(doc)
+        docs.append(doc)
+        index.append(
+            {
+                "file": pdf.name,
+                "pdf_type": pdf_type,
+                "kind": doc.kind,
+                "accounts": doc.accounts,
+                "obsolete": doc.obsolete,
+                "chars": len(md),
+                "from_cache": from_cache,
+                "empty": not bool(md.strip()),
+            }
+        )
+    if empty_count:
+        warnings.warn(
+            f"{empty_count} PDF(s) produced empty markdown — see extract_index.json",
+            stacklevel=2,
+        )
+    index_path.write_text(json.dumps(index, ensure_ascii=False, indent=2), encoding="utf-8")
+    return docs, empty_count
+
+
+def scenario_from_txn_id(txn_id: str) -> Optional[str]:
+    """Extract scenario_id from TXN-<scenario>-<digits> (letter-led scenario only)."""
+    m = TXN_RE.fullmatch((txn_id or "").strip())
+    return m.group(1) if m else None
+
+
+def build_account_map(
+    ledger_rows: list[dict],
+    known_scenarios: Optional[set[str]] = None,
+) -> dict[str, str]:
+    """account_id → scenario_id from txn_id prefix.
+
+    Supports P1/B4/T1/T2 and any letter-led ``TXN-<PREFIX>-<digits>`` pattern.
+    If ``known_scenarios`` is provided (from submission_template), only those
+    prefixes are retained — noise numeric-prefix accounts are ignored.
+    """
+    mapping: dict[str, str] = {}
+    for r in ledger_rows:
+        sid = scenario_from_txn_id(r.get("txn_id") or "")
+        if not sid:
+            continue
+        if known_scenarios is not None and sid not in known_scenarios:
+            continue
+        mapping[r["account_id"]] = sid
+    return mapping
+
+
+def parse_numeric_token(raw: str) -> Optional[float]:
+    """Parse a number without globally deleting commas.
+
+    Thousands separators only: ``1,234.56`` / ``1 234.56``.
+    Decimal comma (``1,5`` / ``1,50``) stays 1.5 — never ``15``.
+    Unparseable → None (caller must not invent a limit).
+    """
+    if raw is None:
+        return None
+    s = str(raw).strip().replace("\u00a0", " ")
+    s = re.sub(r"\s+", "", s)
+    if not s:
+        return None
+    if re.fullmatch(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?", s):
+        return float(s.replace(",", ""))
+    if re.fullmatch(r"\d+(?:\.\d+)?", s):
+        return float(s)
+    if re.fullmatch(r"\d+,\d{1,2}", s):
+        return float(s.replace(",", "."))
+    return None
+
+
+def parse_money(text: str) -> Optional[float]:
+    m = re.search(r"\$?\s*([\d][\d\s,]*(?:\.\d+)?)", text.replace("\u00a0", " "))
+    if not m:
+        return None
+    return parse_numeric_token(m.group(1))
+
+
+def parse_covenants(loan_text: str) -> dict[str, CovenantSpec]:
+    # Prefer structural headings: Article/Section 6 / Статья 6 / Financial Covenants
+    section = re.search(
+        r"(?:##\s*)?(?:Статья|Article|Section|Раздел)\s*(?:6|VI|6\.0)?[^\n]{0,80}?"
+        r"(?:Финансовые ковенанты|Financial Covenants|Covenants)\s*(.+?)"
+        r"(?:\n##\s*(?:Статья|Article|Section|Раздел)\s*(?:7|VII)|\n##\s*Статья 7)",
+        loan_text,
+        re.S | re.I,
+    )
+    if not section:
+        section = re.search(
+            r"## Статья 6[^\n]*\s*(.+?)\n## Статья 7",
+            loan_text,
+            re.S | re.I,
+        )
+    body = section.group(1) if section else loan_text
+    body = body.replace("\xa0", " ")
+    body = re.sub(r"</?u>", "", body)
+    body = re.sub(r"\*+", "", body)
+    specs: dict[str, CovenantSpec] = {}
+    for clause in ("6.1", "6.2", "6.3"):
+        pat = re.compile(
+            rf"(?:Пункт|Clause|Section|п\.)\s*{re.escape(clause)}\s*(.+?)(?=(?:Пункт|Clause|Section|п\.)\s*6\.|$)",
+            re.S | re.I,
+        )
+        m = pat.search(body)
+        text = m.group(1).strip() if m else ""
+        specs[clause] = _infer_covenant(clause, text)
+    return specs
+
+
+def _infer_covenant(clause: str, text: str) -> CovenantSpec:
+    low = text.lower()
+    # Ratios like 0.42x / 2.00x / 1,5x — do NOT strip every comma first
+    # (Russian 1,5x must stay 1.5, not become 15x).
+    ratios: list[float] = []
+    for raw in re.findall(r"([\d][\d\s,.]*)\s*x\b", text, re.I):
+        val = parse_numeric_token(raw)
+        if val is not None:
+            ratios.append(val)
+    dollars: list[float] = []
+    for raw in re.findall(r"\$\s*([\d][\d\s,]*(?:\.\d+)?)", text):
+        val = parse_numeric_token(raw)
+        if val is not None:
+            dollars.append(val)
+    if "не менее" in low or "minimum" in low or "минимальн" in low:
+        direction = "min"
+    elif "не допускать" in low or "не превыша" in low or "maximum" in low or "максимальн" in low:
+        direction = "max"
+    else:
+        direction = "max"
+
+    metric = "unknown"
+    if "capital intensity" in low or "капиталоёмкост" in low:
+        metric = "capital_intensity"
+    elif "покрытия процентов" in low or "interest cover" in low:
+        metric = "interest_cover"
+    elif ("cover of applications" in low or "applications by sources" in low) or (
+        "поступлений по финансированию" in low and "операционных и капитальных" in low
+    ):
+        metric = "sources_over_uses"
+    elif "springing" in low or ("leverage" in low and "финансирован" in low):
+        metric = "springing_leverage"
+    elif "капитальных затрат группы" in low or "группы к ebitda" in low:
+        metric = "group_capex_over_ebitda"
+    elif "неограниченным дочерн" in low or ("переданных" in low and "дочерн" in low):
+        metric = "unrestricted_sub_transfer_ratio"
+    elif "налогов и коммунальных" in low or "налоговой и коммунальной" in low:
+        metric = "tax_util_over_ebitda"
+    elif "совокупн" in low and "обязательств" in low and "персонал" in low:
+        metric = "payroll_obligations_max"
+    elif "страховых премий" in low or "страховое покрытие" in low:
+        metric = "insurance_over_rent_util"
+    elif "ebitda" in low and "выручк" in low and ("рентабельн" in low or "скорректирован" in low):
+        metric = "ebitda_margin"
+    elif "вычетом наибольш" in low and "выручк" in low:
+        metric = "revenue_minus_max_overhead"
+    elif "покрытие расходов на персонал" in low or (
+        "оплату труда и коммунальн" in low and re.search(r"\d+(?:\.\d+)?\s*x", text)
+    ):
+        metric = "revenue_over_payroll_util"
+    elif "overhead line" in low or ("individual overhead" in low) or (
+        "накладных расходов" in low and "наибольш" in low and "вычетом" not in low
+    ):
+        metric = "max_overhead_line"
+    elif "связан" in low or "related-party" in low or "аффилирован" in low:
+        if re.search(r"(\d+(?:\.\d+)?)\s*x\s+.*(операционн|opex)", low):
+            metric = "rp_over_opex"
+        elif re.search(r"(\d+(?:\.\d+)?)\s*x\s+.*(выручк|revenue)", low) or (
+            "proportion of revenue" in low and re.search(r"\d+(?:\.\d+)?\s*x", text, re.I)
+        ):
+            metric = "rp_over_revenue"
+        else:
+            metric = "related_party_max"
+    elif "выручк" in low and ("минимальн" in low or "не ниже" in low or "не менее" in low):
+        # четвертый / четвёртый (Q4). Do not match четверг (Thursday).
+        if "четвёрт" in low or "четверт" in low or "q4" in low:
+            metric = "revenue_q4_min"
+        else:
+            metric = "revenue_min"
+    elif "капитальные затраты" in low and ("максимальн" in low or "не превыша" in low or "не вправе" in low):
+        metric = "capex_max"
+
+    ratio_metrics = {
+        "capital_intensity",
+        "interest_cover",
+        "rp_over_opex",
+        "rp_over_revenue",
+        "sources_over_uses",
+        "springing_leverage",
+        "ebitda_margin",
+        "group_capex_over_ebitda",
+        "tax_util_over_ebitda",
+        "unrestricted_sub_transfer_ratio",
+        "insurance_over_rent_util",
+        "revenue_over_payroll_util",
+    }
+    limit = None
+    springing_trigger = None
+    if metric in ratio_metrics and ratios:
+        limit = ratios[0]
+    elif dollars:
+        limit = dollars[0]
+    elif ratios:
+        limit = ratios[0]
+
+    if metric == "springing_leverage":
+        # Trigger is the $ financing threshold that activates the ratio test —
+        # often the second dollar amount, or the one next to "превышают" / "exceed".
+        trigger_m = re.search(
+            r"(?:превышают|exceed(?:s|ing)?|greater than|above)\s*\$\s*([\d][\d\s,]*(?:\.\d+)?)",
+            text,
+            re.I,
+        )
+        if trigger_m:
+            springing_trigger = parse_numeric_token(trigger_m.group(1))
+        elif len(dollars) >= 2:
+            springing_trigger = dollars[1]
+        elif dollars and ratios:
+            # Single $ amount is the trigger; ratio is the leverage limit
+            springing_trigger = dollars[0]
+        if springing_trigger is None:
+            warnings.warn(
+                f"SPRINGING TRIGGER UNPARSED in clause {clause} — "
+                f"will leave cell INCOMPLETE (not silent COMPLIANT)",
+                stacklevel=2,
+            )
+
+    if metric != "unknown" and limit is None:
+        warnings.warn(
+            f"Unparseable numeric limit for clause {clause} metric={metric} — "
+            f"cell will be left INCOMPLETE (not a fabricated BREACH)",
+            stacklevel=2,
+        )
+
+    return CovenantSpec(
+        clause=clause,
+        text=text,
+        limit=limit,
+        direction=direction,
+        metric=metric,
+        springing_trigger=springing_trigger,
+    )
+
+
+def parse_group_capex(text: str) -> Optional[float]:
+    """Extract group capex additions from consolidated PPE note."""
+    if not text:
+        return None
+    m_start = re.search(
+        r"Net book value at the beginning of the year\s*\|\s*\$?\s*([\d,]+(?:\.\d+)?)",
+        text,
+        re.I,
+    )
+    m_end = re.search(
+        r"Net book value at the end of the year\s*\|\s*\$?\s*([\d,]+(?:\.\d+)?)",
+        text,
+        re.I,
+    )
+    m_dep = re.search(
+        r"Depreciation charge for the year\s*\|\s*\$?\s*([\d,]+(?:\.\d+)?)",
+        text,
+        re.I,
+    )
+    if not (m_start and m_end and m_dep):
+        # Alternate markdown table row: |Label|$amount|
+        m_start = re.search(
+            r"\|Net book value at the beginning of the year\|\$([\d,]+(?:\.\d+)?)\|",
+            text,
+            re.I,
+        )
+        m_end = re.search(
+            r"\|Net book value at the end of the year\|\$([\d,]+(?:\.\d+)?)\|",
+            text,
+            re.I,
+        )
+        m_dep = re.search(
+            r"\|Depreciation charge for the year\|\$([\d,]+(?:\.\d+)?)\|",
+            text,
+            re.I,
+        )
+    if m_start and m_end and m_dep:
+        start = float(m_start.group(1).replace(",", ""))
+        end = float(m_end.group(1).replace(",", ""))
+        dep = float(m_dep.group(1).replace(",", ""))
+        return end - start + dep
+    return None
+
+
+def _company_tokens(name: str) -> set[str]:
+    n = name.lower()
+    n = re.sub(r"[^a-z0-9а-яё]+", " ", n)
+    return {t for t in n.split() if len(t) > 3 and t not in {"jsc", "llp", "llc", "corp", "ltd"}}
+
+
+def doc_mentions_company(markdown: str, company: str) -> bool:
+    if not company:
+        return False
+    tokens = _company_tokens(company)
+    if not tokens:
+        return False
+    low = markdown.lower()
+    hits = sum(1 for t in tokens if t in low)
+    return hits >= max(2, len(tokens) - 1)
+
+
+def parse_kyc_related(kyc_text: str) -> tuple[float, list[str]]:
+    thr = 20.0
+    m = THRESHOLD_RE.search(kyc_text)
+    if m:
+        thr = float(m.group(1))
+    parties = []
+    for org, pct in OWNERSHIP_RE.findall(kyc_text):
+        name = org.strip().strip('"')
+        if float(pct) >= thr:
+            parties.append(name)
+    # Explicit unrestricted subsidiaries listed in KYC
+    return thr, parties
+
+
+def parse_unrestricted_subs(kyc_text: str) -> list[str]:
+    if not kyc_text:
+        return []
+    found = []
+    for m in re.finditer(
+        r"Неограниченн\w+\s+дочерн\w+[^:]*:\s*([^\n]+)",
+        kyc_text,
+        re.I,
+    ):
+        for part in re.split(r"[,;]", m.group(1)):
+            name = part.strip(" .")
+            if len(name) > 3:
+                found.append(name)
+    return found
+
+
+CAPITAL_HOLDING_RE = re.compile(
+    r"\b([\w\"«»\-]+(?:\s+[\w\"«»\-]+){0,4}\s+(?:Capital|Holding(?:\s+Group)?|Holdings|Management(?:\s+Company)?))\b",
+    re.I,
+)
+
+
+def infer_related_from_counterparties(
+    company: str,
+    counterparties: list[str],
+    existing: list[str],
+) -> list[str]:
+    """When KYC ownership table is missing, infer holdco / management vehicles.
+
+    Structural heuristic (not public-set name lists):
+    - Prefer entities whose legal style is Capital / Holding Group / Management Co
+    - Require token overlap with the borrower OR an explicit holdco/management style
+    - Skip obvious vendor/supply names (* Supply, * Uniforms, * Services Supply)
+    """
+    if existing:
+        return existing
+    tokens = _company_tokens(company)
+    inferred: list[str] = []
+    for cp in counterparties:
+        # Skip clear operating vendors
+        if re.search(r"\b(supply|uniforms?|landscaping|advisory services supply)\b", cp, re.I):
+            continue
+        m = CAPITAL_HOLDING_RE.search(cp)
+        if not m:
+            continue
+        name = m.group(1).strip()
+        low = name.lower()
+        is_holdco = bool(
+            re.search(r"\b(capital|holding group|management(?:\s+company)?)\b", low)
+        )
+        # Plain "* Holdings" alone is weaker — need borrower token overlap
+        is_holdings_only = bool(re.search(r"\bholdings\b", low)) and not is_holdco
+        overlap = bool(tokens & set(re.findall(r"[a-zа-яё]{4,}", low)))
+        if is_holdco or (is_holdings_only and overlap) or (overlap and is_holdco):
+            if is_holdco or overlap:
+                inferred.append(name)
+    out = []
+    seen = set()
+    for n in inferred:
+        key = normalize_party(n)
+        if key and key not in seen:
+            seen.add(key)
+            out.append(n)
+    return out
+
+
+def is_unrestricted_sub(counterparty: str, unrestricted: list[str]) -> bool:
+    if any(party_match(counterparty, [u]) for u in unrestricted):
+        return True
+    # Structural: asset-transfer counterparty styled as Holdings (security package
+    # carve-out) but not as "* Assets *" (typically still restricted).
+    low = counterparty.lower()
+    if re.search(r"\bholdings\b", low) and not re.search(r"\bassets\b", low):
+        if re.search(r"\b(llp|jsc|llc|ltd|inc|ao|too)\b", low):
+            return True
+    return False
+
+
+def normalize_party(name: str) -> str:
+    n = name.lower()
+    n = n.replace("l.l.p.", "llp").replace("l.l.p", "llp")
+    n = re.sub(r"[^a-z0-9а-яё]+", " ", n)
+    n = re.sub(r"\s+", " ", n).strip()
+    n = re.sub(r"\b(llp|jsc|llc|inc|ltd|ao|too)\b", "", n).strip()
+    return n
+
+
+def party_match(counterparty: str, related: list[str]) -> bool:
+    cp = normalize_party(counterparty)
+    for r in related:
+        rn = normalize_party(r)
+        if not rn:
+            continue
+        if rn in cp or cp in rn:
+            return True
+        # token overlap
+        rt, ct = set(rn.split()), set(cp.split())
+        if len(rt & ct) >= max(1, min(2, len(rt))):
+            # require distinctive token (not just group/holding)
+            distinctive = rt & ct - {"group", "holding", "holdings", "capital", "partners", "company", "co"}
+            if distinctive:
+                return True
+    return False
+
+
+def assemble_borrowers(
+    docs: list[Document], account_to_scenario: dict[str, str]
+) -> dict[str, BorrowerPack]:
+    packs: dict[str, BorrowerPack] = {}
+    for acc, sid in account_to_scenario.items():
+        packs[sid] = BorrowerPack(scenario_id=sid, account_id=acc)
+
+    for doc in docs:
+        for acc in doc.accounts:
+            sid = account_to_scenario.get(acc)
+            if not sid:
+                continue
+            pack = packs[sid]
+            pack.docs.append(doc)
+            if doc.kind == "loan" and not doc.obsolete:
+                year_m = re.search(r"от 1 января (\d{4})", doc.markdown)
+                year = int(year_m.group(1)) if year_m else 0
+                prev_year = 0
+                if pack.loan_text:
+                    pm = re.search(r"от 1 января (\d{4})", pack.loan_text)
+                    prev_year = int(pm.group(1)) if pm else 0
+                if year >= prev_year and len(doc.markdown) >= len(pack.loan_text) * 0.9:
+                    pack.loan_text = doc.markdown
+            elif doc.kind == "kyc":
+                if len(doc.markdown) > len(pack.kyc_text):
+                    pack.kyc_text = doc.markdown
+            elif doc.kind == "auditor_final":
+                if len(doc.markdown) > len(pack.auditor_final):
+                    pack.auditor_final = doc.markdown
+            elif doc.kind == "auditor_aup":
+                pack.auditor_final = (pack.auditor_final + "\n" + doc.markdown).strip()
+            elif doc.kind == "auditor_interim":
+                pack.auditor_interim = (pack.auditor_interim + "\n" + doc.markdown).strip()
+            elif "переклассифицирована для целей соблюдения" in doc.markdown and doc.kind == "other":
+                pack.auditor_final = (pack.auditor_final + "\n" + doc.markdown).strip()
+
+    for pack in packs.values():
+        if pack.loan_text:
+            pack.covenants = parse_covenants(pack.loan_text)
+            cm = re.search(r"между\s+\*\*([^*]+)\*\*", pack.loan_text)
+            if cm:
+                pack.company = cm.group(1).strip()
+        if pack.kyc_text:
+            thr, parties = parse_kyc_related(pack.kyc_text)
+            pack.ownership_threshold = thr
+            pack.related_parties = parties
+            pack.unrestricted_subs = parse_unrestricted_subs(pack.kyc_text)
+
+    # KYC docs sometimes omit ACC-; attach by company name
+    for doc in docs:
+        if doc.kind != "kyc":
+            continue
+        for pack in packs.values():
+            if pack.kyc_text:
+                continue
+            if pack.company and doc_mentions_company(doc.markdown, pack.company):
+                pack.kyc_text = doc.markdown
+                pack.docs.append(doc)
+                thr, parties = parse_kyc_related(doc.markdown)
+                pack.ownership_threshold = thr
+                pack.related_parties = parties
+                pack.unrestricted_subs = parse_unrestricted_subs(doc.markdown)
+
+    # Link group / consolidated reports by company name mention
+    for doc in docs:
+        if "consolidated" not in doc.markdown.lower() and "консолидирован" not in doc.markdown.lower():
+            continue
+        for pack in packs.values():
+            if not doc_mentions_company(doc.markdown, pack.company):
+                continue
+            gc = parse_group_capex(doc.markdown)
+            if gc is not None:
+                pack.group_capex_usd = gc
+                pack.group_text = doc.markdown
+            elif len(doc.markdown) > len(pack.group_text):
+                pack.group_text = doc.markdown
+    return packs

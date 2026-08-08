@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.cache/
+
+# OS junk
+.DS_Store
+Thumbs.db
+
+# Dev / tooling (do not ship)
+.gstack/
+scripts/_dev_probes/
+_dev_probes/
+
+# PDF extract caches (regenerated at runtime)
+**/_cache_extract/
+data/extracted/
+data/doc_index.json
+
+# Local score reports (submission.json is the tracked deliverable)
+score_report.json

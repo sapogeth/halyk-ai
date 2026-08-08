@@ -1,0 +1,382 @@
+"""Ledger loading, FX, auditor adjustments, metric computation."""
+from __future__ import annotations
+
+import csv
+import re
+import warnings
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Optional
+
+from agent.categories import (
+    CAPEX,
+    CONSULTING,
+    FINANCING,
+    INSURANCE,
+    INTEREST,
+    OPEX,
+    OTHER,
+    PAYROLL,
+    RENT,
+    REVENUE,
+    TAX,
+    UTILITIES,
+    classify_row,
+)
+from agent.documents import TXN_ID_RE, is_interim_auditor_text, party_match
+
+_EUR_FX_WARNED: set[str] = set()
+
+# Shared with pipeline.py — auditor CP substring used to bind reclass rows to ledger txns.
+RECLASS_CP_PREFIX_LEN = 15
+
+
+def reset_run_fx_warnings() -> None:
+    _EUR_FX_WARNED.clear()
+
+
+def eur_1to1_warning_count() -> int:
+    return len(_EUR_FX_WARNED)
+
+
+def counterparty_prefix_match(auditor_cp: str, ledger_cp: str) -> bool:
+    needle = (auditor_cp or "").lower()[:RECLASS_CP_PREFIX_LEN]
+    return bool(needle) and needle in (ledger_cp or "").lower()
+
+
+@dataclass
+class Txn:
+    txn_id: str
+    date: str
+    account_id: str
+    counterparty: str
+    description: str
+    amount: float  # signed original
+    currency: str
+    amount_usd: float = 0.0
+    category: str = OTHER
+    excluded: bool = False
+    related: bool = False
+
+
+@dataclass
+class AuditorAdjustments:
+    reclass: dict[str, str] = field(default_factory=dict)  # txn_id or key -> new category
+    reclass_by_cp_amt: list[tuple[str, float, str, str]] = field(default_factory=list)
+    # (counterparty_substr, amount, from_cat, to_cat)
+    exclude_txns: set[str] = field(default_factory=set)
+    add_expenses: list[tuple[str, float, str]] = field(default_factory=list)
+    # (label, amount_usd, category)
+    fx_rates: list[tuple[str, float]] = field(default_factory=list)  # (counterparty, usd_per_eur_or_rate)
+    fx_pairs: list[tuple[float, float]] = field(default_factory=list)  # (eur_amount, usd_amount)
+    considered_kept: set[str] = field(default_factory=set)  # txn ids where original kept
+
+
+def load_ledger(path: Path) -> list[dict]:
+    rows = []
+    with path.open(newline="", encoding="utf-8") as f:
+        for r in csv.DictReader(f):
+            if not r.get("txn_id") or not r.get("amount"):
+                continue
+            rows.append(r)
+    return rows
+
+
+def parse_auditor_adjustments(text: str) -> AuditorAdjustments:
+    adj = AuditorAdjustments()
+    if not text:
+        return adj
+
+    interim = is_interim_auditor_text(text)
+
+    for m in re.finditer(
+        rf"Операция\s+({TXN_ID_RE.pattern}).{{0,200}}?(?:исключена из ковенантного периода|относится к услугам, оказанным в период с 20\d{{2}})",
+        text,
+        re.S | re.I,
+    ):
+        adj.exclude_txns.add(m.group(1))
+
+    for m in re.finditer(
+        rf"Операция\s+({TXN_ID_RE.pattern}),?\s+датированная.{{0,80}}?исключена из ковенантного периода",
+        text,
+        re.S | re.I,
+    ):
+        adj.exclude_txns.add(m.group(1))
+
+    # EN exclusion variants
+    for m in re.finditer(
+        rf"(?:Transaction|Txn)\s+({TXN_ID_RE.pattern}).{{0,160}}?(?:excluded from (?:the )?covenant period|outside the covenant period)",
+        text,
+        re.S | re.I,
+    ):
+        adj.exclude_txns.add(m.group(1))
+
+    if interim:
+        return adj
+
+    for m in re.finditer(
+        rf"Операция\s+({TXN_ID_RE.pattern}),?\s+первоначально учтённ\w*\s+как\s+([^($,\n]+?)(?:\s*\([^)]*\))?,?\s+переклассифицирована для целей соблюдения ковенантов как\s+([^.]+)\.",
+        text,
+        re.I,
+    ):
+        tid, _src, dst = m.group(1), m.group(2).strip(), m.group(3).strip()
+        adj.reclass[tid] = _norm_cat(dst)
+
+    for m in re.finditer(
+        r"Сумма в размере \$([\d,]+(?:\.\d{2})?), выплаченная контрагенту ([^,]+), первоначально учтённ\w* как ([^,]+), переклассифицирована для целей соблюдения ковенантов как ([^.]+)\.",
+        text,
+        re.I,
+    ):
+        amt = float(m.group(1).replace(",", ""))
+        cp = m.group(2).strip()
+        src = _norm_cat(m.group(3))
+        dst = _norm_cat(m.group(4))
+        adj.reclass_by_cp_amt.append((cp, amt, src, dst))
+
+    for m in re.finditer(
+        rf"Операция\s+({TXN_ID_RE.pattern}).{{0,300}}?первоначальная классификация\s*\(([^)]+)\)\s*сохраняется",
+        text,
+        re.S | re.I,
+    ):
+        adj.considered_kept.add(m.group(1))
+        adj.reclass.pop(m.group(1), None)
+
+    for m in re.finditer(
+        r"совокупное обязательство по программе выходных пособий в размере \$([\d,]+(?:\.\d{2})?)",
+        text,
+        re.I,
+    ):
+        adj.add_expenses.append(("severance_program", -float(m.group(1).replace(",", "")), PAYROLL))
+
+    for m in re.finditer(
+        rf"Операция\s+({TXN_ID_RE.pattern})(?:\s*\(([^)]+)\))?.{{0,160}}?не отражена в выгрузке реестра;\s*фактическая сумма операции составляет \$([\d,]+(?:\.\d{{2}})?)\s*\((расход|приход)\)",
+        text,
+        re.S | re.I,
+    ):
+        tid = m.group(1)
+        counterparty = (m.group(2) or "").lower()
+        amt = float(m.group(3).replace(",", ""))
+        sign = -1 if "расход" in m.group(4).lower() else 1
+        snippet = m.group(0).lower()
+        if any(w in snippet + counterparty for w in ["personnel", "payroll", "персонал", "труд"]):
+            cat = PAYROLL
+        elif any(w in snippet + counterparty for w in ["tax", "revenue committee", "налог", "фнс", "state revenue"]):
+            cat = TAX
+        elif any(w in snippet + counterparty for w in ["utility", "electric", "коммунал"]):
+            cat = UTILITIES
+        else:
+            cat = OTHER
+        adj.add_expenses.append((tid, sign * amt, cat))
+
+    for m in re.finditer(
+        r"счёт на сумму\s+([\d,]+\.\d{2})\s*EUR\s+урегулирован платежом в долларах США в размере \$([\d,]+\.\d{2})",
+        text,
+        re.I,
+    ):
+        eur = float(m.group(1).replace(",", ""))
+        usd = float(m.group(2).replace(",", ""))
+        adj.fx_pairs.append((eur, usd))
+
+    # EN FX disclosure
+    for m in re.finditer(
+        r"([\d,]+\.\d{2})\s*EUR\s+(?:settled|paid|converted).*?\$([\d,]+\.\d{2})",
+        text,
+        re.I | re.S,
+    ):
+        eur = float(m.group(1).replace(",", ""))
+        usd = float(m.group(2).replace(",", ""))
+        if (eur, usd) not in adj.fx_pairs:
+            adj.fx_pairs.append((eur, usd))
+
+    seen_exp: set[tuple] = set()
+    uniq = []
+    for label, amount, cat in adj.add_expenses:
+        key = (label, round(float(amount), 2), cat)
+        if key in seen_exp:
+            continue
+        seen_exp.add(key)
+        uniq.append((label, amount, cat))
+    adj.add_expenses = uniq
+    return adj
+
+
+def _norm_cat(raw: str) -> str:
+    r = raw.strip().strip("«»\"'").lower()
+    mapping = [
+        (REVENUE, ["выручк", "revenue"]),
+        (CAPEX, ["капитальн", "capex", "capital"]),
+        (OPEX, ["операционн", "operating"]),
+        (RENT, ["арендн", "rent", "lease"]),
+        (PAYROLL, ["оплату труда", "оплата труда", "персонал", "payroll"]),
+        (UTILITIES, ["коммунальн", "utilit"]),
+        (TAX, ["налог", "tax"]),
+        (INSURANCE, ["страхов", "insurance"]),
+        (INTEREST, ["процентн", "interest"]),
+        (CONSULTING, ["консультац", "advisory", "consult"]),
+        (FINANCING, ["финансирован", "financ"]),
+    ]
+    for cat, keys in mapping:
+        if any(k in r for k in keys):
+            return cat
+    return raw.strip()
+
+
+def resolve_fx_rate(adj: AuditorAdjustments) -> tuple[float, bool]:
+    """Return (usd_per_eur, documented). Never silently invent a market rate."""
+    if adj.fx_pairs:
+        eur, usd = adj.fx_pairs[0]
+        if eur:
+            return usd / eur, True
+    return 1.0, False
+
+
+def build_txns(
+    rows: list[dict],
+    account_id: str,
+    related_parties: list[str],
+    adj: AuditorAdjustments,
+    *,
+    year_end: str = "2025-12-31",
+    default_eur_usd: Optional[float] = None,
+) -> list[Txn]:
+    documented_fx = False
+    if adj.fx_pairs:
+        fx, documented_fx = resolve_fx_rate(adj)
+    elif default_eur_usd is not None:
+        fx = default_eur_usd
+        documented_fx = False
+        warnings.warn(
+            f"Using caller-supplied EUR/USD={fx} without auditor FX disclosure "
+            f"for account {account_id}",
+            stacklevel=2,
+        )
+    else:
+        fx = 1.0
+        documented_fx = False
+
+    eur_rows = [r for r in rows if r["account_id"] == account_id and r.get("currency") == "EUR"]
+    if eur_rows and not documented_fx and default_eur_usd is None and account_id not in _EUR_FX_WARNED:
+        _EUR_FX_WARNED.add(account_id)
+        warnings.warn(
+            f"Account {account_id}: {len(eur_rows)} EUR row(s) but no auditor FX rate — "
+            f"treating EUR amounts as USD 1:1 (not inventing a market rate). "
+            f"Provide document FX or pass default_eur_usd explicitly.",
+            stacklevel=2,
+        )
+
+    txns: list[Txn] = []
+    for r in rows:
+        if r["account_id"] != account_id:
+            continue
+        amt = float(r["amount"])
+        cur = r["currency"]
+        amount_usd = amt * fx if cur == "EUR" else amt
+        # match fx pair by absolute eur amount
+        if cur == "EUR" and adj.fx_pairs:
+            for eur, usd in adj.fx_pairs:
+                if abs(abs(amt) - eur) < 0.02:
+                    amount_usd = usd if amt > 0 else -usd
+                    break
+
+        cat = classify_row(r["description"], amt)
+        tid = r["txn_id"]
+        if tid in adj.reclass:
+            cat = adj.reclass[tid]
+        for cp, a, _src, dst in adj.reclass_by_cp_amt:
+            # Auditor amounts are in USD — match converted USD or raw when already USD
+            if not counterparty_prefix_match(cp, r["counterparty"]):
+                continue
+            if abs(abs(amount_usd) - a) < 0.02 or abs(abs(amt) - a) < 0.02:
+                cat = dst
+            elif cur == "EUR" and fx and abs(abs(amt) * fx - a) < 0.05:
+                cat = dst
+
+        t = Txn(
+            txn_id=tid,
+            date=r["date"],
+            account_id=account_id,
+            counterparty=r["counterparty"],
+            description=r["description"],
+            amount=amt,
+            currency=cur,
+            amount_usd=amount_usd,
+            category=cat,
+            excluded=tid in adj.exclude_txns,
+            related=party_match(r["counterparty"], related_parties),
+        )
+        txns.append(t)
+
+    # synthetic off-ledger
+    for label, amount, cat in adj.add_expenses:
+        txns.append(
+            Txn(
+                txn_id=label if label.startswith("TXN-") else f"OFF-{label}",
+                date=year_end,
+                account_id=account_id,
+                counterparty="OFF-LEDGER",
+                description=label,
+                amount=amount,
+                currency="USD",
+                amount_usd=amount,
+                category=cat if cat != OTHER else classify_row(label, amount),
+                excluded=False,
+                related=False,
+            )
+        )
+    return txns
+
+
+def sum_cat(txns: list[Txn], category: str, expenses: bool | None = None) -> float:
+    total = 0.0
+    for t in txns:
+        if t.excluded:
+            continue
+        if t.category != category:
+            continue
+        if expenses is True and t.amount_usd >= 0:
+            continue
+        if expenses is False and t.amount_usd <= 0:
+            continue
+        total += abs(t.amount_usd) if expenses else t.amount_usd
+    return total
+
+
+def sum_net_expense(txns: list[Txn], category: str) -> float:
+    """Net expense outflow for a category (credits reduce the total)."""
+    total = 0.0
+    for t in txns:
+        if t.excluded or t.category != category:
+            continue
+        if t.amount_usd < 0:
+            total += abs(t.amount_usd)
+        elif t.amount_usd > 0:
+            total -= abs(t.amount_usd)
+    return max(total, 0.0)
+
+
+def covenant_opex(txns: list[Txn]) -> float:
+    """Operating expenses for covenant EBITDA / capital-intensity denominators."""
+    return sum_net_expense(txns, OPEX)
+
+
+def covenant_rent(txns: list[Txn]) -> float:
+    return sum_net_expense(txns, RENT)
+
+
+def sum_related_payments(txns: list[Txn]) -> tuple[float, list[Txn]]:
+    items = []
+    total = 0.0
+    for t in txns:
+        if t.excluded or not t.related:
+            continue
+        if t.amount_usd >= 0:
+            continue
+        total += abs(t.amount_usd)
+        items.append(t)
+    return total, items
+
+
+def ebitda(txns: list[Txn]) -> float:
+    rev = sum(t.amount_usd for t in txns if not t.excluded and t.category == REVENUE and t.amount_usd > 0)
+    opex = covenant_opex(txns)
+    return rev - opex

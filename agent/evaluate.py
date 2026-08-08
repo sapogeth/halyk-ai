@@ -1,0 +1,422 @@
+"""Covenant evaluation + evidence txn selection."""
+from __future__ import annotations
+
+import warnings
+from dataclasses import dataclass
+from typing import Optional
+
+from agent.categories import (
+    CAPEX,
+    CONSULTING,
+    FINANCING,
+    INSURANCE,
+    INTEREST,
+    PAYROLL,
+    RENT,
+    REVENUE,
+    TAX,
+    UTILITIES,
+)
+from agent.documents import CovenantSpec, is_unrestricted_sub
+from agent.ledger import (
+    Txn,
+    covenant_opex,
+    covenant_rent,
+    ebitda,
+    sum_cat,
+    sum_net_expense,
+    sum_related_payments,
+)
+from agent.period import FiscalPeriod
+
+
+@dataclass
+class Answer:
+    status: Optional[str]
+    actual: Optional[float]
+    evidence_txn_id: Optional[str]
+    metric: str
+    detail: str = ""
+    incomplete: bool = False
+
+
+RATIO_METRICS = {
+    "capital_intensity",
+    "interest_cover",
+    "rp_over_opex",
+    "rp_over_revenue",
+    "sources_over_uses",
+    "springing_leverage",
+    "ebitda_margin",
+    "group_capex_over_ebitda",
+    "tax_util_over_ebitda",
+    "unrestricted_sub_transfer_ratio",
+    "insurance_over_rent_util",
+    "revenue_over_payroll_util",
+}
+
+
+def _status(actual: float, limit: Optional[float], direction: str, *, as_ratio: bool = False) -> str:
+    """Decide COMPLIANT / BREACH.
+
+    Absolute tests: strict numeric compare.
+
+    Ratio max tests: if the *reported* 2-decimal figure still equals the limit,
+    allow COMPLIANT only when the raw excess is ≤ 5% of the limit. This is a
+    reporting/rounding materiality band (not a general waiver): it keeps
+    clear breaches (e.g. 0.043 vs 0.04 → 8%+ over) as BREACH while treating
+    near-limit noise that rounds to the same 2-dp figure as at-limit.
+    Prefer not flipping BREACH→COMPLIANT when round(actual,2) > round(limit,2).
+    """
+    if limit is None:
+        warnings.warn("Covenant limit is None — cannot decide status", stacklevel=2)
+        return "BREACH"
+    if direction == "min":
+        return "COMPLIANT" if actual + 1e-9 >= limit else "BREACH"
+    if as_ratio and limit > 0:
+        if round(actual, 2) <= round(limit, 2) + 1e-9 and (actual - limit) / limit <= 0.05 + 1e-12:
+            return "COMPLIANT"
+    return "COMPLIANT" if actual <= limit + 1e-9 else "BREACH"
+
+
+def _round(x: float) -> float:
+    return round(abs(x) + 1e-12, 2)
+
+
+def evidence_leave_one_out(
+    txns: list[Txn],
+    compute_fn,
+    base_status: str,
+    prefer_related: bool = False,
+    prefer_ids: Optional[set[str]] = None,
+) -> Optional[str]:
+    """Find single txn whose removal flips status; else null (GT intent)."""
+    prefer_ids = prefer_ids or set()
+    candidates = [t for t in txns if not t.excluded and t.txn_id.startswith("TXN-")]
+
+    def sort_key(t: Txn):
+        return (
+            0 if t.txn_id in prefer_ids else 1,
+            0 if (prefer_related and t.related) else 1,
+            -abs(t.amount_usd),
+        )
+
+    for t in sorted(candidates, key=sort_key):
+        subset = [x for x in txns if x.txn_id != t.txn_id]
+        _actual, status = compute_fn(subset)
+        if status != base_status:
+            return t.txn_id
+    return None
+
+
+def _adjusted_ebitda(ts: list[Txn]) -> float:
+    """EBITDA for margin covenants: treat consulting/advisory as operating cost."""
+    base = ebitda(ts)
+    consult = sum_net_expense(ts, CONSULTING)
+    return base - consult
+
+
+def evaluate_covenant(
+    spec: CovenantSpec,
+    txns: list[Txn],
+    *,
+    group_capex_usd: float | None = None,
+    unrestricted_subs: list[str] | None = None,
+    auditor_reclass_ids: set[str] | None = None,
+    period: FiscalPeriod | None = None,
+) -> Answer:
+    metric = spec.metric
+    limit = spec.limit
+    unrestricted_subs = unrestricted_subs or []
+    auditor_reclass_ids = auditor_reclass_ids or set()
+    as_ratio = metric in RATIO_METRICS
+    q4_start = period.q4_start if period else "2025-10-01"
+
+    if metric != "unknown" and limit is None:
+        warnings.warn(
+            f"Unparseable limit for clause {spec.clause} metric={metric} — "
+            f"leaving INCOMPLETE (not fabricating BREACH)",
+            stacklevel=2,
+        )
+        return Answer(
+            status=None,
+            actual=None,
+            evidence_txn_id=None,
+            metric=metric,
+            detail="unparseable_limit",
+            incomplete=True,
+        )
+
+    def pack(
+        actual: float,
+        status: str,
+        evidence: Optional[str],
+        detail: str = "",
+        *,
+        incomplete: bool = False,
+    ) -> Answer:
+        return Answer(
+            status=None if incomplete else status,
+            actual=None if incomplete else _round(actual),
+            evidence_txn_id=evidence,
+            metric=metric,
+            detail=detail,
+            incomplete=incomplete,
+        )
+
+    def st(actual: float, direction: str) -> str:
+        return _status(actual, limit, direction, as_ratio=as_ratio)
+
+    def maybe_evidence(compute, status: str, *, prefer_related: bool = False) -> Optional[str]:
+        # Emit evidence only when leave-one-out flips status; otherwise null
+        # (matches CASE / GT intent for cells where no single txn determines).
+        if status != "BREACH":
+            return None
+        return evidence_leave_one_out(
+            txns,
+            compute,
+            status,
+            prefer_related=prefer_related,
+            prefer_ids=auditor_reclass_ids,
+        )
+
+    if metric == "capital_intensity":
+        def compute(ts):
+            capex = sum_cat(ts, CAPEX, True)
+            den = covenant_opex(ts) + covenant_rent(ts)
+            actual = (capex / den) if den else 0.0
+            return actual, st(actual, "max")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "revenue_min":
+        def compute(ts):
+            actual = sum(t.amount_usd for t in ts if not t.excluded and t.category == REVENUE and t.amount_usd > 0)
+            return actual, st(actual, "min")
+
+        actual, status = compute(txns)
+        return pack(actual, status, None)
+
+    if metric == "revenue_q4_min":
+        def compute(ts):
+            actual = sum(
+                t.amount_usd
+                for t in ts
+                if not t.excluded and t.category == REVENUE and t.amount_usd > 0 and t.date >= q4_start
+            )
+            return actual, st(actual, "min")
+
+        actual, status = compute(txns)
+        return pack(actual, status, None)
+
+    if metric == "related_party_max":
+        def compute(ts):
+            actual, _ = sum_related_payments(ts)
+            return actual, st(actual, "max")
+
+        actual, status = compute(txns)
+        ev = (
+            evidence_leave_one_out(txns, compute, status, prefer_related=True)
+            if status == "BREACH"
+            else None
+        )
+        return pack(actual, status, ev)
+
+    if metric == "rp_over_revenue":
+        def compute(ts):
+            rp, _ = sum_related_payments(ts)
+            rev = sum(t.amount_usd for t in ts if not t.excluded and t.category == REVENUE and t.amount_usd > 0)
+            actual = (rp / rev) if rev else 0.0
+            return actual, st(actual, "max")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status, prefer_related=True))
+
+    if metric == "rp_over_opex":
+        def compute(ts):
+            rp, _ = sum_related_payments(ts)
+            opex = covenant_opex(ts)
+            actual = (rp / opex) if opex else 0.0
+            return actual, st(actual, "max")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status, prefer_related=True))
+
+    if metric == "capex_max":
+        def compute(ts):
+            actual = sum_cat(ts, CAPEX, True)
+            return actual, st(actual, "max")
+
+        actual, status = compute(txns)
+        return pack(actual, status, None)
+
+    if metric == "interest_cover":
+        def compute(ts):
+            e = ebitda(ts)
+            interest = sum_cat(ts, INTEREST, True)
+            actual = (e / interest) if interest else 0.0
+            return actual, st(actual, "min")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "max_overhead_line":
+        def compute(ts):
+            actual = max(sum_net_expense(ts, PAYROLL), sum_net_expense(ts, UTILITIES))
+            return actual, st(actual, "max")
+
+        actual, status = compute(txns)
+        return pack(actual, status, None)
+
+    if metric == "sources_over_uses":
+        def compute(ts):
+            sources = sum(
+                t.amount_usd
+                for t in ts
+                if not t.excluded and t.amount_usd > 0 and t.category in {REVENUE, FINANCING}
+            )
+            uses = covenant_opex(ts) + sum_cat(ts, CAPEX, True)
+            actual = (sources / uses) if uses else 0.0
+            return actual, st(actual, "min")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "springing_leverage":
+        fin = sum(
+            t.amount_usd
+            for t in txns
+            if not t.excluded and t.amount_usd > 0 and t.category == FINANCING
+        )
+        trigger = spec.springing_trigger
+        if trigger is None:
+            warnings.warn(
+                "SPRINGING TRIGGER UNPARSED — leaving INCOMPLETE "
+                "(refusing silent COMPLIANT when the $ trigger cannot be read)",
+                stacklevel=2,
+            )
+            return pack(0.0, "COMPLIANT", None, detail="missing_trigger", incomplete=True)
+        e = ebitda(txns)
+        actual = (fin / e) if e else 0.0
+        if fin <= trigger:
+            return pack(actual, "COMPLIANT", None, detail="not_sprung")
+        return pack(actual, st(actual, "max"), None)
+
+    if metric == "ebitda_margin":
+        def compute(ts):
+            rev = sum(t.amount_usd for t in ts if not t.excluded and t.category == REVENUE and t.amount_usd > 0)
+            e = _adjusted_ebitda(ts)
+            actual = (e / rev) if rev else 0.0
+            return actual, st(actual, "min")
+
+        actual, status = compute(txns)
+        return pack(actual, status, None)
+
+    if metric == "group_capex_over_ebitda":
+        def compute(ts):
+            e = ebitda(ts)
+            gc = group_capex_usd if group_capex_usd is not None else sum_cat(ts, CAPEX, True)
+            actual = (gc / e) if e else 0.0
+            return actual, st(actual, "max")
+
+        actual, status = compute(txns)
+        return pack(actual, status, None)
+
+    if metric == "tax_util_over_ebitda":
+        def compute(ts):
+            e = ebitda(ts)
+            num = sum_net_expense(ts, TAX) + sum_net_expense(ts, UTILITIES)
+            actual = (num / e) if e else 0.0
+            return actual, st(actual, "max")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "payroll_obligations_max":
+        def compute(ts):
+            actual = sum_net_expense(ts, PAYROLL)
+            return actual, st(actual, "max")
+
+        actual, status = compute(txns)
+        return pack(actual, status, None)
+
+    if metric == "unrestricted_sub_transfer_ratio":
+        def compute(ts):
+            transfers = 0.0
+            for t in ts:
+                if t.excluded or t.category != CAPEX or t.amount_usd >= 0:
+                    continue
+                d = t.description.lower()
+                if "transfer" not in d or "subsidiary" not in d:
+                    continue
+                if is_unrestricted_sub(t.counterparty, unrestricted_subs):
+                    transfers += abs(t.amount_usd)
+            capex = sum_cat(ts, CAPEX, True)
+            actual = (transfers / capex) if capex else 0.0
+            return actual, st(actual, "max")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "insurance_over_rent_util":
+        def compute(ts):
+            ins = sum_cat(ts, INSURANCE, True)
+            den = sum_cat(ts, RENT, True) + sum_cat(ts, UTILITIES, True)
+            actual = (ins / den) if den else 0.0
+            return actual, st(actual, "min")
+
+        actual, status = compute(txns)
+        return pack(actual, status, None)
+
+    if metric == "revenue_minus_max_overhead":
+        def compute(ts):
+            rev = sum(t.amount_usd for t in ts if not t.excluded and t.category == REVENUE and t.amount_usd > 0)
+            actual = rev - max(sum_net_expense(ts, PAYROLL), sum_net_expense(ts, TAX))
+            return actual, st(actual, "min")
+
+        actual, status = compute(txns)
+        return pack(actual, status, None)
+
+    if metric == "revenue_over_payroll_util":
+        def compute(ts):
+            rev = sum(t.amount_usd for t in ts if not t.excluded and t.category == REVENUE and t.amount_usd > 0)
+            den = sum_net_expense(ts, PAYROLL) + sum_net_expense(ts, UTILITIES)
+            actual = (rev / den) if den else 0.0
+            return actual, st(actual, "min")
+
+        actual, status = compute(txns)
+        return pack(actual, status, None)
+
+    low = spec.text.lower()
+    if "связан" in low or "related" in low or "аффилир" in low:
+        spec2 = CovenantSpec(
+            spec.clause, spec.text, spec.limit, "max", "related_party_max", spec.springing_trigger
+        )
+        return evaluate_covenant(
+            spec2,
+            txns,
+            group_capex_usd=group_capex_usd,
+            unrestricted_subs=unrestricted_subs,
+            auditor_reclass_ids=auditor_reclass_ids,
+            period=period,
+        )
+    if "выручк" in low:
+        spec2 = CovenantSpec(
+            spec.clause, spec.text, spec.limit, "min", "revenue_min", spec.springing_trigger
+        )
+        return evaluate_covenant(
+            spec2,
+            txns,
+            group_capex_usd=group_capex_usd,
+            unrestricted_subs=unrestricted_subs,
+            auditor_reclass_ids=auditor_reclass_ids,
+            period=period,
+        )
+
+    warnings.warn(
+        f"UNPARSED covenant metric for clause {spec.clause}: leaving cell incomplete "
+        f"(not inventing COMPLIANT/0.0). Text head: {spec.text[:120]!r}",
+        stacklevel=2,
+    )
+    return pack(0.0, "COMPLIANT", None, detail="unparsed", incomplete=True)
