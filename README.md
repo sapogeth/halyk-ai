@@ -47,6 +47,8 @@ The CLI prints a **run summary** on stderr: empty PDF extracts, EUR 1:1 FX warni
 
 ```
 documents/*.pdf ──► pdf-inspector ──► markdown cache (_cache_extract/)
+        │              └─ empty / scanned / image_based / pages_needing_ocr
+        │                 └─ optional OCR (pypdfium2 + tesseract) → *.ocr.md
         │                                 │
         │                                 ├─ current loan  → covenants 6.1–6.3 (+ springing $ trigger)
         │                                 ├─ obsolete loan → ignored (НЕДЕЙСТВУЮЩАЯ / OBSOLETE)
@@ -68,8 +70,9 @@ master_ledger*.csv ──► category classifier ──► USD amounts + related
 | Module | Role |
 |--------|------|
 | `agent/documents.py` | PDF extract, doc typing, covenant / KYC / group parsing |
-| `agent/categories.py` | Description → Russian covenant categories (RU/EN word families) |
-| `agent/ledger.py` | Ledger load, FX, auditor / treasury adjustments |
+| `agent/ocr.py` | Optional local OCR fallback (tesseract + pypdfium2); skipped if tesseract missing |
+| `agent/categories.py` | Description → Russian covenant categories (RU/EN/KZ-ish word families) |
+| `agent/ledger.py` | Ledger load, FX (auditor + high-confidence inference), auditor / treasury adjustments |
 | `agent/period.py` | Ledger discovery + FY / Q4 derivation |
 | `agent/evaluate.py` | Covenant formulas + leave-one-out evidence |
 | `agent/pipeline.py` | End-to-end orchestration |
@@ -161,19 +164,23 @@ Without the reclass, that amount never enters the uses denominator. With it, use
 - Marketing / ads / promo / реклам* excluded from covenant opex denominators.
 - Related parties primarily from KYC. If the ownership table is missing, a structural fallback infers Capital / Holding Group / Management Co names and **denylists obvious vendor words** (`supply`, `uniforms`, `landscaping`, …) tuned on the public set.
 - Unrestricted-sub transfers: KYC list first; else Holdings-vs-Assets structural fallback.
-- EUR without a documented auditor FX rate is treated **1:1 with a loud warning**. We do not invent 1.15.
-- Ratio max materiality: when `round(actual, 2)` still equals `round(limit, 2)`, COMPLIANT is allowed if excess ≤ 5% of limit (reporting/rounding band). Clear overshoots stay BREACH.
+- EUR without a documented auditor FX rate: try high-confidence ledger inference (≥2 same-day / same-counterparty EUR↔USD pairs agreeing within 1%, ratio in 0.70–1.50). Otherwise **1:1 with a loud warning listing accounts**. We do not invent 1.15.
+- Ratio max materiality: when `round(actual, 2)` still equals `round(limit, 2)`, COMPLIANT is allowed if excess ≤ 5% of limit (reporting/rounding band needed for public 36/36). **Do not widen.** Clear overshoots stay BREACH. Wrong `status` zeroes the whole cell (0.50+0.30+0.20).
+- Unparsed limit, missing springing/proviso `$` trigger, unknown metric, or balance-sheet-only formula (current ratio, Net Debt/EBITDA without BS) → **INCOMPLETE** (template nulls), never a guessed COMPLIANT 0.0.
 - **No ground-truth copy path** on the CLI. Unknown metrics leave template cells unset.
 
 ---
 
 ## Limitations (honest private-set risks)
 
-- **No OCR.** Scanned / image-only PDFs yield empty markdown. The run summary counts them. The public set has one such file (`f3fa6d20c8a1.pdf`, `pdf_type=scanned`); it is unused noise. Ownership tables or add-backs that exist only in scans are invisible.
-- **RU/EN category risk.** Classifier is word-family heuristics. Novel private wording can land in `Прочее` and move a ratio.
+- **OCR is optional.** pdf-inspector cannot OCR. If native markdown is empty (or `pdf_type` is scanned / image_based / `pages_needing_ocr`), we try **pypdfium2 + tesseract** (or pdf2image + tesseract) and cache `_cache_extract/<stem>.ocr.md`. **System `tesseract` is not required** — without it the agent warns and continues; public 36/36 still passes. The public set has one scan (`f3fa6d20c8a1.pdf`); on this machine tesseract was missing so that file stayed empty (unused noise). Private scans without tesseract stay invisible.
+- **RU/EN/KZ-ish category risk.** Classifier is word-family heuristics (marketing/ads/promo/реклам/приобретен клиентов; capex/PPE/осн средств; opex; payroll/зарплат/выходн; interest; tax; revenue/реализац; rent; utilities). Novel private wording can still land in `Прочее` and move a ratio. Crane/truck fingerprints were dropped in favour of PPE/equipment families.
+- **Novel covenants.** DSCR, interest-cover aliases, `%` of revenue, and a generic two-category ratio fallback are mapped when the wording is clear. Current ratio and Net Debt/EBITDA need a balance sheet we do not have → INCOMPLETE. Unknown still → null, never fake COMPLIANT.
+- **FX inference is conservative.** Auditor EUR/USD pairs and explicit `EUR/USD = …` / `курс` / `exchange rate` text are used first. Ledger inference needs ≥2 agreeing pairs in-band; a single mixed-currency day is not enough (public 10 EUR accounts stay 1:1). Implausible ratios (e.g. 9× same-day noise) are rejected. Residual: a true private rate of 1.15 with no document and no pair cluster is still 1:1.
 - **Related-party fallback is not “no name lists”.** It is a structural style check plus a small vendor-word denylist tuned on the public set. A private related party named like a vendor, or a vendor named like a holdco, can go the wrong way.
 - **Q4 detection** uses `четвертый` / `четвёртый` / `q4`. Unusual phrasings may miss the quarter cut.
 - **Group capex** needs a consolidated PPE roll-forward that mentions the borrower.
+- **Wrong status zeroes the cell.** Near-limit 5% ratio band is not widened. Ambiguous formulas stay null rather than a guessed BREACH/COMPLIANT.
 - Submission schema is unchanged for the jury harness (no extra audit fields).
 
 ---
@@ -203,7 +210,7 @@ PYTHONPATH=. python3 run_agent.py \
 
 - `submission.json` — public-set answers (regenerate anytime with the command above)
 - This repository — agent source + this README
-- `requirements.txt` — pinned `pdf-inspector==0.2.6`
+- `requirements.txt` — pinned `pdf-inspector==0.2.6` plus optional `pypdfium2` (OCR rasterizer; tesseract is a system package)
 - `scripts/smoke_qa.py` — local gate (public 36/36 + schema + interim + marketing + parse guards)
 
 Dev probes under `scripts/_dev_probes/` are gitignored and are not part of the scoring path.

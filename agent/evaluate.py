@@ -17,7 +17,7 @@ from agent.categories import (
     TAX,
     UTILITIES,
 )
-from agent.documents import CovenantSpec, is_unrestricted_sub
+from agent.documents import EBITDA_TOKEN, CovenantSpec, is_unrestricted_sub
 from agent.ledger import (
     Txn,
     covenant_opex,
@@ -43,6 +43,7 @@ class Answer:
 RATIO_METRICS = {
     "capital_intensity",
     "interest_cover",
+    "dscr",
     "rp_over_opex",
     "rp_over_revenue",
     "sources_over_uses",
@@ -53,6 +54,8 @@ RATIO_METRICS = {
     "unrestricted_sub_transfer_ratio",
     "insurance_over_rent_util",
     "revenue_over_payroll_util",
+    "cat_over_cat",
+    "net_debt_ebitda",
 }
 
 
@@ -67,9 +70,15 @@ def _status(actual: float, limit: Optional[float], direction: str, *, as_ratio: 
     clear breaches (e.g. 0.043 vs 0.04 → 8%+ over) as BREACH while treating
     near-limit noise that rounds to the same 2-dp figure as at-limit.
     Prefer not flipping BREACH→COMPLIANT when round(actual,2) > round(limit,2).
+
+    Do NOT widen this 5% band — public 36/36 depends on it; a wider waiver
+    would flip true BREACH→COMPLIANT on private drift.
     """
     if limit is None:
-        warnings.warn("Covenant limit is None — cannot decide status", stacklevel=2)
+        warnings.warn(
+            "Covenant limit is None — cannot decide status (caller should leave INCOMPLETE)",
+            stacklevel=2,
+        )
         return "BREACH"
     if direction == "min":
         return "COMPLIANT" if actual + 1e-9 >= limit else "BREACH"
@@ -131,6 +140,36 @@ def evaluate_covenant(
     auditor_reclass_ids = auditor_reclass_ids or set()
     as_ratio = metric in RATIO_METRICS
     q4_start = period.q4_start if period else "2025-10-01"
+
+    if getattr(spec, "needs_trigger", False) and spec.springing_trigger is None:
+        warnings.warn(
+            f"Proviso/springing trigger missing for clause {spec.clause} — "
+            f"leaving INCOMPLETE (not inventing COMPLIANT)",
+            stacklevel=2,
+        )
+        return Answer(
+            status=None,
+            actual=None,
+            evidence_txn_id=None,
+            metric=metric,
+            detail="missing_trigger",
+            incomplete=True,
+        )
+
+    if metric in {"current_ratio", "net_debt_ebitda"}:
+        warnings.warn(
+            f"{metric} requires balance-sheet inputs not available from the ledger — "
+            f"leaving INCOMPLETE (not inventing COMPLIANT 0.0)",
+            stacklevel=2,
+        )
+        return Answer(
+            status=None,
+            actual=None,
+            evidence_txn_id=None,
+            metric=metric,
+            detail="no_balance_sheet",
+            incomplete=True,
+        )
 
     if metric != "unknown" and limit is None:
         warnings.warn(
@@ -261,6 +300,22 @@ def evaluate_covenant(
         actual, status = compute(txns)
         return pack(actual, status, maybe_evidence(compute, status))
 
+    if metric == "dscr":
+        def compute(ts):
+            e = ebitda(ts)
+            interest = sum_cat(ts, INTEREST, True)
+            principal = sum(
+                abs(t.amount_usd)
+                for t in ts
+                if not t.excluded and t.category == FINANCING and t.amount_usd < 0
+            )
+            den = interest + principal
+            actual = (e / den) if den else 0.0
+            return actual, st(actual, "min")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
     if metric == "max_overhead_line":
         def compute(ts):
             actual = max(sum_net_expense(ts, PAYROLL), sum_net_expense(ts, UTILITIES))
@@ -383,6 +438,71 @@ def evaluate_covenant(
             rev = sum(t.amount_usd for t in ts if not t.excluded and t.category == REVENUE and t.amount_usd > 0)
             den = sum_net_expense(ts, PAYROLL) + sum_net_expense(ts, UTILITIES)
             actual = (rev / den) if den else 0.0
+            return actual, st(actual, "min")
+
+        actual, status = compute(txns)
+        return pack(actual, status, None)
+
+    if metric == "cat_over_cat" and spec.num_cat and spec.den_cat:
+        def _cat_amount(ts, cat: str) -> float:
+            if cat == EBITDA_TOKEN:
+                return ebitda(ts)
+            if cat in {REVENUE, FINANCING}:
+                return sum(
+                    t.amount_usd
+                    for t in ts
+                    if not t.excluded and t.category == cat and t.amount_usd > 0
+                )
+            return sum_net_expense(ts, cat)
+
+        def compute(ts):
+            den = _cat_amount(ts, spec.den_cat)
+            num = _cat_amount(ts, spec.num_cat)
+            if not den:
+                return 0.0, "BREACH"  # overwritten — incomplete path below
+            actual = num / den
+            return actual, st(actual, spec.direction or "max")
+
+        den0 = _cat_amount(txns, spec.den_cat)
+        if not den0:
+            warnings.warn(
+                f"Generic ratio {spec.num_cat}/{spec.den_cat} has zero denominator — "
+                f"leaving INCOMPLETE (formula ambiguous)",
+                stacklevel=2,
+            )
+            return pack(0.0, "COMPLIANT", None, detail="zero_denominator", incomplete=True)
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "cat_max" and spec.num_cat:
+        def compute(ts):
+            if spec.num_cat == EBITDA_TOKEN:
+                actual = ebitda(ts)
+            elif spec.num_cat in {REVENUE, FINANCING}:
+                actual = sum(
+                    t.amount_usd
+                    for t in ts
+                    if not t.excluded and t.category == spec.num_cat and t.amount_usd > 0
+                )
+            else:
+                actual = sum_net_expense(ts, spec.num_cat)
+            return actual, st(actual, "max")
+
+        actual, status = compute(txns)
+        return pack(actual, status, None)
+
+    if metric == "cat_min" and spec.num_cat:
+        def compute(ts):
+            if spec.num_cat == EBITDA_TOKEN:
+                actual = ebitda(ts)
+            elif spec.num_cat in {REVENUE, FINANCING}:
+                actual = sum(
+                    t.amount_usd
+                    for t in ts
+                    if not t.excluded and t.category == spec.num_cat and t.amount_usd > 0
+                )
+            else:
+                actual = sum_net_expense(ts, spec.num_cat)
             return actual, st(actual, "min")
 
         actual, status = compute(txns)

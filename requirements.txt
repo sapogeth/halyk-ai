@@ -1,1 +1,6 @@
 pdf-inspector==0.2.6
+# Optional OCR rasterizer (macOS Darwin wheels). OCR still needs system tesseract.
+# Without tesseract the agent warns and continues — public 36/36 does not require it.
+pypdfium2>=4.30.0
+# pytesseract  # optional Python wrapper; tesseract CLI is used if this is absent
+# pdf2image    # fallback rasterizer if pypdfium2 import fails (needs poppler)

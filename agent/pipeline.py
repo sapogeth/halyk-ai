@@ -18,10 +18,13 @@ from agent.ledger import (
     AuditorAdjustments,
     build_txns,
     counterparty_prefix_match,
+    eur_1to1_accounts,
     eur_1to1_warning_count,
+    infer_fx_from_ledger,
     load_ledger,
     parse_auditor_adjustments,
     reset_run_fx_warnings,
+    resolve_fx_rate,
 )
 from agent.period import (
     derive_period_from_dates,
@@ -127,19 +130,28 @@ def run_agent(
         for d in pack.docs:
             if d.kind in {"auditor_aup", "auditor_final"}:
                 sources.append(d.markdown)
-            elif d.kind == "other" and "переклассифицирована для целей соблюдения" in d.markdown:
-                if "промежуточн" not in d.markdown[:800].lower():
+            elif d.kind == "other" and (
+                "переклассифицирована для целей соблюдения" in d.markdown
+                or "переквалифицирована для целей соблюдения" in d.markdown
+                or "reclassified for covenant" in d.markdown.lower()
+            ):
+                if "промежуточн" not in d.markdown[:800].lower() and "interim" not in d.markdown[:800].lower():
                     sources.append(d.markdown)
-            elif "не отражена в выгрузке реестра" in d.markdown or "казначейств" in d.markdown.lower():
+            elif (
+                "не отражена в выгрузке реестра" in d.markdown
+                or "not reflected in the ledger" in d.markdown.lower()
+                or "казначейств" in d.markdown.lower()
+                or "treasury memo" in d.markdown.lower()
+            ):
                 sources.append(d.markdown)
         for src in sources:
             _merge_adj(adj, parse_auditor_adjustments(src))
 
-        fx = 1.0
-        if adj.fx_pairs:
-            eur, usd = adj.fx_pairs[0]
-            if eur:
-                fx = usd / eur
+        fx, documented_fx = resolve_fx_rate(adj)
+        if not documented_fx:
+            inferred = infer_fx_from_ledger(rows, pack.account_id)
+            if inferred is not None:
+                fx = inferred
 
         # Map amount+counterparty reclasses onto concrete txn ids (USD-aware for EUR rows)
         for r in rows:
@@ -221,7 +233,8 @@ def _print_run_summary(
     lines = [
         "======== RUN SUMMARY ========",
         f"PDFs processed: {total_pdfs}  (empty extracts: {empty_pdfs})",
-        f"EUR 1:1 (no documented FX): {eur_1to1} account(s)",
+        f"EUR 1:1 (no documented/inferred FX): {eur_1to1} account(s)"
+        + (f" — {', '.join(eur_1to1_accounts())}" if eur_1to1_accounts() else ""),
         f"Incomplete cells: {incomplete_cells} / {total_cells}",
     ]
     if incomplete_cells == 0:

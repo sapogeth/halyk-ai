@@ -11,6 +11,24 @@ from typing import Optional
 
 import pdf_inspector
 
+from agent.categories import (
+    CAPEX,
+    CONSULTING,
+    FINANCING,
+    INSURANCE,
+    INTEREST,
+    MARKETING,
+    OPEX,
+    PAYROLL,
+    RENT,
+    REVENUE,
+    TAX,
+    UTILITIES,
+)
+from agent.ocr import load_or_run_ocr, needs_ocr
+
+EBITDA_TOKEN = "__ebitda__"
+
 # Scenario-prefixed txn ids: TXN-P1-0039, TXN-T2-0001, TXN-B4-0026, …
 # Middle token must start with a letter so noise rows like TXN-9001-0036 are ignored.
 TXN_RE = re.compile(r"TXN-([A-Za-z][A-Za-z0-9]*)-(\d+)")
@@ -148,6 +166,9 @@ class CovenantSpec:
     direction: str = "max"  # max | min
     metric: str = "unknown"
     springing_trigger: Optional[float] = None  # $ threshold that activates the test
+    num_cat: Optional[str] = None  # for generic cat_over_cat / cat_max / cat_min
+    den_cat: Optional[str] = None
+    needs_trigger: bool = False  # proviso/springing language without a parsed $ trigger
 
 
 @dataclass
@@ -168,9 +189,35 @@ class BorrowerPack:
     docs: list[Document] = field(default_factory=list)
 
 
-def _extract_one(pdf: Path) -> tuple[str, str]:
+def _extract_one(pdf: Path) -> tuple[str, str, list]:
     result = pdf_inspector.process_pdf(str(pdf))
-    return (result.markdown or ""), getattr(result, "pdf_type", "unknown") or "unknown"
+    md = result.markdown or ""
+    pdf_type = getattr(result, "pdf_type", "unknown") or "unknown"
+    pages = list(getattr(result, "pages_needing_ocr", None) or [])
+    return md, pdf_type, pages
+
+
+def _write_extract_meta(
+    meta_path: Path,
+    *,
+    pdf_type: str,
+    md: str,
+    pages_needing_ocr: list,
+    ocr_used: bool = False,
+) -> None:
+    meta_path.write_text(
+        json.dumps(
+            {
+                "pdf_type": pdf_type,
+                "chars": len(md),
+                "empty": not bool(md.strip()),
+                "pages_needing_ocr": pages_needing_ocr,
+                "ocr_used": ocr_used,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
 
 
 def extract_pdfs(docs_dir: Path, cache_dir: Path) -> tuple[list[Document], int]:
@@ -186,10 +233,14 @@ def extract_pdfs(docs_dir: Path, cache_dir: Path) -> tuple[list[Document], int]:
         md_path = cache_dir / f"{pdf.stem}.md"
         meta_path = cache_dir / f"{pdf.stem}.meta.json"
         from_cache = False
+        pages_needing_ocr: list = []
+        ocr_used = False
+        ocr_from_cache = False
         if md_path.exists() and meta_path.exists():
             md = md_path.read_text(encoding="utf-8")
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
             pdf_type = meta.get("pdf_type", "unknown")
+            pages_needing_ocr = list(meta.get("pages_needing_ocr") or [])
             from_cache = True
             # Empty cache is NOT success forever — re-extract once.
             if not md.strip():
@@ -197,33 +248,47 @@ def extract_pdfs(docs_dir: Path, cache_dir: Path) -> tuple[list[Document], int]:
                     f"Empty cached extract for {pdf.name}; re-extracting",
                     stacklevel=2,
                 )
-                md, pdf_type = _extract_one(pdf)
+                md, pdf_type, pages_needing_ocr = _extract_one(pdf)
                 md_path.write_text(md, encoding="utf-8")
-                meta_path.write_text(
-                    json.dumps(
-                        {"pdf_type": pdf_type, "chars": len(md), "empty": not bool(md.strip())},
-                        ensure_ascii=False,
-                    ),
-                    encoding="utf-8",
+                _write_extract_meta(
+                    meta_path,
+                    pdf_type=pdf_type,
+                    md=md,
+                    pages_needing_ocr=pages_needing_ocr,
                 )
                 from_cache = False
         else:
-            md, pdf_type = _extract_one(pdf)
+            md, pdf_type, pages_needing_ocr = _extract_one(pdf)
             md_path.write_text(md, encoding="utf-8")
-            meta_path.write_text(
-                json.dumps(
-                    {"pdf_type": pdf_type, "chars": len(md), "empty": not bool(md.strip())},
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
+            _write_extract_meta(
+                meta_path,
+                pdf_type=pdf_type,
+                md=md,
+                pages_needing_ocr=pages_needing_ocr,
             )
+
+        native_empty = not bool(md.strip())
+        if needs_ocr(md, pdf_type, pages_needing_ocr):
+            ocr_md, ocr_from_cache = load_or_run_ocr(pdf, cache_dir)
+            # Downstream parsers see OCR text only when native extract is empty.
+            if native_empty and ocr_md.strip():
+                md = ocr_md
+                ocr_used = True
+                _write_extract_meta(
+                    meta_path,
+                    pdf_type=pdf_type,
+                    md=md,
+                    pages_needing_ocr=pages_needing_ocr,
+                    ocr_used=True,
+                )
 
         if not md.strip():
             empty_count += 1
             warnings.warn(
-                f"EMPTY PDF EXTRACT: {pdf.name} (pdf_type={pdf_type}). "
-                f"Scanned/image-only PDFs have no OCR path yet — content invisible. "
-                f"TODO: optional OCR fallback (tesseract/ocrmypdf) when available.",
+                f"EMPTY PDF EXTRACT: {pdf.name} (pdf_type={pdf_type}, "
+                f"pages_needing_ocr={pages_needing_ocr}). "
+                f"Native extract empty; OCR fallback produced no usable text "
+                f"(tesseract optional — see README).",
                 stacklevel=2,
             )
 
@@ -246,6 +311,9 @@ def extract_pdfs(docs_dir: Path, cache_dir: Path) -> tuple[list[Document], int]:
                 "chars": len(md),
                 "from_cache": from_cache,
                 "empty": not bool(md.strip()),
+                "ocr_used": ocr_used,
+                "ocr_from_cache": ocr_from_cache,
+                "pages_needing_ocr": pages_needing_ocr,
             }
         )
     if empty_count:
@@ -313,6 +381,151 @@ def parse_money(text: str) -> Optional[float]:
     return parse_numeric_token(m.group(1))
 
 
+_CAT_HINTS: list[tuple[str, tuple[str, ...]]] = [
+    (REVENUE, ("выручк", "реализац", "revenue", "sales proceeds")),
+    (CAPEX, ("капитальн", "capex", "ppe", "основн средств", "fixed assets", "capital expenditure")),
+    (OPEX, ("операционн", "opex", "operating expense", "operating cost")),
+    (RENT, ("арендн", "арендн", "rent", "lease payment")),
+    (PAYROLL, ("оплату труда", "оплата труда", "payroll", "персонал", "зарплат", "severance", "выходн")),
+    (TAX, ("налог", "tax")),
+    (UTILITIES, ("коммунал", "utilit")),
+    (INSURANCE, ("страхов", "insurance")),
+    (INTEREST, ("процентн", "interest expense", "interest cost", "interest cover")),
+    (MARKETING, ("маркетинг", "реклам", "marketing", "advertis")),
+    (CONSULTING, ("консультац", "advisory", "consult")),
+    (FINANCING, ("поступлений по финансированию", "финансирован", "drawdown", "financing proceeds")),
+    (EBITDA_TOKEN, ("ebitda", "ебитда")),
+]
+
+
+def _infer_direction(low: str) -> str:
+    """max vs min from inequality language (не превышать / не ниже / at least / not exceed)."""
+    min_keys = (
+        "не менее",
+        "не ниже",
+        "minimum",
+        "минимальн",
+        "at least",
+        "no less than",
+        "не допускать снижения",
+        "ниже величины",
+        "not less than",
+    )
+    max_keys = (
+        "не превыша",
+        "не более",
+        "не выше",
+        "maximum",
+        "максимальн",
+        "not exceed",
+        "must not exceed",
+        "shall not exceed",
+        "ceiling",
+        "не вправе допускать, чтобы",
+    )
+    min_hit = any(k in low for k in min_keys)
+    max_hit = any(k in low for k in max_keys)
+    if min_hit and not max_hit:
+        return "min"
+    if max_hit and not min_hit:
+        return "max"
+    if min_hit and max_hit:
+        if any(k in low for k in ("не менее", "не ниже", "at least", "минимальн", "ниже величины", "no less than")):
+            return "min"
+        return "max"
+    return "max"
+
+
+def _category_hits(low: str) -> list[tuple[int, str]]:
+    hits: list[tuple[int, str]] = []
+    seen: set[str] = set()
+    for cat, keys in _CAT_HINTS:
+        best: Optional[int] = None
+        for key in keys:
+            idx = low.find(key)
+            if idx >= 0 and (best is None or idx < best):
+                best = idx
+        if best is not None and cat not in seen:
+            hits.append((best, cat))
+            seen.add(cat)
+    hits.sort()
+    return hits
+
+
+def _has_springing_proviso(low: str) -> bool:
+    if "springing" in low:
+        return True
+    if "применяется только при условии" in low:
+        return True
+    if re.search(r"only (?:applies|applicable|tested)\b.{0,100}(?:if|when|provided)", low):
+        return True
+    if re.search(
+        r"(?:при условии|provided that|only if).{0,120}(?:превыш|exceed|greater than|above)",
+        low,
+    ):
+        return True
+    return False
+
+
+def _try_generic_metric(
+    text: str,
+    low: str,
+    *,
+    ratios: list[float],
+    dollars: list[float],
+    percents: list[float],
+    direction: str,
+) -> tuple[str, Optional[float], str, Optional[str], Optional[str]]:
+    """Map novel two-noun + limit wording onto cat_over_cat / cat_max / cat_min.
+
+    Unknown / balance-sheet-only formulas stay unknown → INCOMPLETE downstream.
+    """
+    hits = _category_hits(low)
+    cats = [c for _, c in hits]
+    limit: Optional[float] = None
+    if ratios:
+        limit = ratios[0]
+    elif percents:
+        limit = percents[0]
+    elif dollars:
+        limit = dollars[0]
+
+    # Explicit "ratio of X to Y" / "отношение X к Y"
+    num_cat = den_cat = None
+    m = re.search(
+        r"(?:отношен\w*|коэффициент)\s+(.+?)\s+к\s+(.+?)(?:\s+(?:не|должен|величин|за период)|[,.;]|$)",
+        low,
+    )
+    if not m:
+        m = re.search(r"ratio of\s+(.+?)\s+to\s+(.+?)(?:\s|$|,|\.)", low)
+    if m:
+        left_hits = _category_hits(m.group(1))
+        right_hits = _category_hits(m.group(2))
+        if left_hits and right_hits:
+            num_cat, den_cat = left_hits[0][1], right_hits[0][1]
+
+    if num_cat is None and len(cats) >= 2 and (ratios or percents):
+        num_cat, den_cat = cats[0], cats[1]
+
+    if num_cat and den_cat and num_cat != den_cat and (ratios or percents or limit is not None):
+        return "cat_over_cat", limit if (ratios or percents) else None, direction, num_cat, den_cat
+
+    # Single category vs revenue as a % or x
+    if percents and any(c == REVENUE for c in cats) and len([c for c in cats if c != REVENUE]) == 1:
+        other = next(c for c in cats if c != REVENUE)
+        return "cat_over_cat", percents[0], direction, other, REVENUE
+
+    if len(cats) == 1 and dollars:
+        cat = cats[0]
+        if cat == EBITDA_TOKEN:
+            return "unknown", None, direction, None, None
+        if direction == "min":
+            return "cat_min", dollars[0], "min", cat, None
+        return "cat_max", dollars[0], "max", cat, None
+
+    return "unknown", None, direction, None, None
+
+
 def parse_covenants(loan_text: str) -> dict[str, CovenantSpec]:
     # Prefer structural headings: Article/Section 6 / Статья 6 / Financial Covenants
     section = re.search(
@@ -358,18 +571,44 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
         val = parse_numeric_token(raw)
         if val is not None:
             dollars.append(val)
-    if "не менее" in low or "minimum" in low or "минимальн" in low:
-        direction = "min"
-    elif "не допускать" in low or "не превыша" in low or "maximum" in low or "максимальн" in low:
-        direction = "max"
-    else:
-        direction = "max"
+    percents: list[float] = []
+    for raw in re.findall(r"([\d][\d\s,.]*)\s*%", text):
+        val = parse_numeric_token(raw)
+        if val is not None and 0 < val <= 100:
+            percents.append(val / 100.0)
+    direction = _infer_direction(low)
+    num_cat: Optional[str] = None
+    den_cat: Optional[str] = None
 
     metric = "unknown"
     if "capital intensity" in low or "капиталоёмкост" in low:
         metric = "capital_intensity"
-    elif "покрытия процентов" in low or "interest cover" in low:
+    elif (
+        "dscr" in low
+        or "debt service coverage" in low
+        or "debt-service coverage" in low
+        or "покрытия долгового обслуживания" in low
+        or "покрытие обслуживания долга" in low
+        or "обслуживания долга" in low
+    ):
+        metric = "dscr"
+    elif (
+        "покрытия процентов" in low
+        or "покрытие процентов" in low
+        or "покрытия процентных" in low
+        or "interest cover" in low
+        or "interest coverage" in low
+        or "times interest earned" in low
+        or re.search(r"\bicr\b", low)
+    ):
         metric = "interest_cover"
+    elif "current ratio" in low or "текущей ликвидности" in low:
+        metric = "current_ratio"
+    elif (
+        ("net debt" in low or "чистый долг" in low or "чистого долга" in low)
+        and ("ebitda" in low or "ебитда" in low)
+    ):
+        metric = "net_debt_ebitda"
     elif ("cover of applications" in low or "applications by sources" in low) or (
         "поступлений по финансированию" in low and "операционных и капитальных" in low
     ):
@@ -401,8 +640,16 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
     elif "связан" in low or "related-party" in low or "аффилирован" in low:
         if re.search(r"(\d+(?:\.\d+)?)\s*x\s+.*(операционн|opex)", low):
             metric = "rp_over_opex"
-        elif re.search(r"(\d+(?:\.\d+)?)\s*x\s+.*(выручк|revenue)", low) or (
-            "proportion of revenue" in low and re.search(r"\d+(?:\.\d+)?\s*x", text, re.I)
+        elif (
+            re.search(r"(\d+(?:\.\d+)?)\s*x\s+.*(выручк|revenue)", low)
+            or (
+                "proportion of revenue" in low
+                and (re.search(r"\d+(?:\.\d+)?\s*x", text, re.I) or percents)
+            )
+            or (
+                percents
+                and ("выручк" in low or "revenue" in low)
+            )
         ):
             metric = "rp_over_revenue"
         else:
@@ -416,9 +663,19 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
     elif "капитальные затраты" in low and ("максимальн" in low or "не превыша" in low or "не вправе" in low):
         metric = "capex_max"
 
+    if metric == "unknown":
+        g_metric, g_limit, g_dir, num_cat, den_cat = _try_generic_metric(
+            text, low, ratios=ratios, dollars=dollars, percents=percents, direction=direction
+        )
+        if g_metric != "unknown":
+            metric = g_metric
+            direction = g_dir
+            # generic helper returns the preferred limit; fall through to assignment too
+
     ratio_metrics = {
         "capital_intensity",
         "interest_cover",
+        "dscr",
         "rp_over_opex",
         "rp_over_revenue",
         "sources_over_uses",
@@ -429,15 +686,21 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
         "unrestricted_sub_transfer_ratio",
         "insurance_over_rent_util",
         "revenue_over_payroll_util",
+        "cat_over_cat",
+        "net_debt_ebitda",
     }
     limit = None
     springing_trigger = None
     if metric in ratio_metrics and ratios:
         limit = ratios[0]
+    elif metric in ratio_metrics and percents:
+        limit = percents[0]
     elif dollars:
         limit = dollars[0]
     elif ratios:
         limit = ratios[0]
+    elif percents:
+        limit = percents[0]
 
     if metric == "springing_leverage":
         # Trigger is the $ financing threshold that activates the ratio test —
@@ -461,7 +724,15 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
                 stacklevel=2,
             )
 
-    if metric != "unknown" and limit is None:
+    needs_trigger = _has_springing_proviso(low) and springing_trigger is None
+    if needs_trigger and metric not in {"springing_leverage", "unknown"}:
+        warnings.warn(
+            f"Clause {clause} has proviso/springing language but no $ trigger — "
+            f"cell will be INCOMPLETE (not a guessed COMPLIANT)",
+            stacklevel=2,
+        )
+
+    if metric != "unknown" and limit is None and metric not in {"current_ratio", "net_debt_ebitda"}:
         warnings.warn(
             f"Unparseable numeric limit for clause {clause} metric={metric} — "
             f"cell will be left INCOMPLETE (not a fabricated BREACH)",
@@ -475,6 +746,9 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
         direction=direction,
         metric=metric,
         springing_trigger=springing_trigger,
+        num_cat=num_cat,
+        den_cat=den_cat,
+        needs_trigger=needs_trigger or (metric == "springing_leverage" and springing_trigger is None),
     )
 
 

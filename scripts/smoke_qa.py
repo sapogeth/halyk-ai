@@ -11,20 +11,23 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from agent.categories import MARKETING, OPEX, classify_row
+from agent.categories import CAPEX, MARKETING, OPEX, classify_row
 from agent.documents import (
     CovenantSpec,
     TXN_ID_RE,
+    _infer_direction,
     parse_covenants,
     parse_numeric_token,
     scenario_from_txn_id,
 )
+from agent.ocr import needs_ocr, tesseract_available
 from agent.evaluate import evaluate_covenant
 from agent.ledger import (
     RECLASS_CP_PREFIX_LEN,
     Txn,
     covenant_opex,
     counterparty_prefix_match,
+    infer_fx_from_ledger,
     parse_auditor_adjustments,
 )
 from agent.period import discover_ledger, derive_period_from_dates
@@ -56,9 +59,17 @@ def main() -> int:
         "Рекламная кампания Q1",
         "promo campaign launch",
         "ads placement — radio",
+        "Приобретение клиентов — Q2 campaign",
+        "жарнама кампаниясы",
     ):
         if classify_row(desc, -100.0) != MARKETING:
             failures.append(f"marketing classify miss: {desc!r} -> {classify_row(desc, -100.0)}")
+    if classify_row("Приобретение основных средств — линия", -100.0) != CAPEX:
+        failures.append(
+            f"capex family miss: {classify_row('Приобретение основных средств — линия', -100.0)}"
+        )
+    if classify_row("PPE additions — new line", -100.0) != CAPEX:
+        failures.append(f"ppe family miss: {classify_row('PPE additions — new line', -100.0)}")
     opex = covenant_opex(
         [
             Txn("TXN-P1-0001", "2025-01-01", "A", "C", "m", -100, "USD", -100, MARKETING),
@@ -182,6 +193,48 @@ def main() -> int:
     if not q4_specs.get("6.1") or q4_specs["6.1"].metric != "revenue_q4_min":
         failures.append(f"Q4 без ё not classified: {q4_specs.get('6.1')}")
 
+    # Novel archetypes: DSCR, % of revenue (not only x / $)
+    dscr_loan = (
+        "## Статья 6. Финансовые ковенанты\n"
+        "Пункт 6.1 Minimum DSCR / debt service coverage ratio of at least 1.25x.\n"
+        "Пункт 6.2 Related-party payments shall not exceed 5% of revenue.\n"
+        "## Статья 7\n"
+    )
+    dscr_specs = parse_covenants(dscr_loan)
+    if not dscr_specs.get("6.1") or dscr_specs["6.1"].metric != "dscr" or dscr_specs["6.1"].limit != 1.25:
+        failures.append(f"DSCR parse failed: {dscr_specs.get('6.1')}")
+    if dscr_specs["6.1"].direction != "min":
+        failures.append(f"DSCR direction should be min: {dscr_specs['6.1'].direction}")
+    if (
+        not dscr_specs.get("6.2")
+        or dscr_specs["6.2"].metric != "rp_over_revenue"
+        or abs((dscr_specs["6.2"].limit or 0) - 0.05) > 1e-9
+    ):
+        failures.append(f"% of revenue parse failed: {dscr_specs.get('6.2')}")
+
+    # Auditor paraphrases (составляет около / в пользу / EN reclass)
+    para = (
+        "Сумма составляет около $250,000.00, выплаченная в пользу Acme Advisory LLP, "
+        "первоначально учтённая как Консультационные услуги, переквалифицирована для целей "
+        "соблюдения ковенантов как Операционные расходы."
+    )
+    para_adj = parse_auditor_adjustments(para)
+    if not para_adj.reclass_by_cp_amt:
+        failures.append("paraphrase reclass_by_cp_amt missed составляет около / в пользу")
+    en_re = (
+        "Transaction TXN-T2-0001 originally recorded as Consulting "
+        "reclassified for covenant purposes as Operating expenses."
+    )
+    en_adj = parse_auditor_adjustments(en_re)
+    if "TXN-T2-0001" not in en_adj.reclass:
+        failures.append(f"EN reclass missed: {en_adj.reclass}")
+
+    # Inequality direction from text (wrong direction zeroes the cell)
+    if _infer_direction("shall not exceed 2.00x / не превышать 2.00x") != "max":
+        failures.append("not exceed / не превышать should be max")
+    if _infer_direction("at least 1.50x / не ниже 1.50x") != "min":
+        failures.append("at least / не ниже should be min")
+
     # Missing springing $ trigger → INCOMPLETE, not silent COMPLIANT
     sprung = CovenantSpec("6.1", "springing leverage test", 1.7, "max", "springing_leverage", None)
     sprung_ans = evaluate_covenant(sprung, [])
@@ -193,6 +246,35 @@ def main() -> int:
     no_lim_ans = evaluate_covenant(no_lim, [])
     if not no_lim_ans.incomplete or no_lim_ans.status is not None:
         failures.append(f"unparseable limit should be incomplete: {no_lim_ans}")
+
+    # OCR fallback is optional: empty/scanned triggers, missing tesseract must not crash
+    if not needs_ocr("", "scanned", [1, 2, 3]):
+        failures.append("needs_ocr should trigger on empty+scanned")
+    if not needs_ocr("   ", "image_based", None):
+        failures.append("needs_ocr should trigger on blank markdown")
+    if needs_ocr("# Loan agreement\nСтатья 6", "text", None):
+        failures.append("needs_ocr should not trigger on native text extract")
+    # Public scan exists; agent must still score 36/36 without tesseract
+    _ = tesseract_available()
+
+    # FX: documented EUR/USD rate text + high-confidence ledger inference (≥2 pairs)
+    fx_txt = "Applied exchange rate EUR/USD = 1.08 for covenant testing."
+    fx_adj = parse_auditor_adjustments(fx_txt)
+    if not fx_adj.fx_rates or abs(fx_adj.fx_rates[0][1] - 1.08) > 1e-9:
+        failures.append(f"EUR/USD text rate missed: {fx_adj.fx_rates}")
+    fx_rows = [
+        {"account_id": "ACC-X", "date": "2025-03-01", "counterparty": "Rho GmbH", "amount": "-1000.00", "currency": "EUR"},
+        {"account_id": "ACC-X", "date": "2025-03-01", "counterparty": "Rho GmbH", "amount": "-1080.00", "currency": "USD"},
+        {"account_id": "ACC-X", "date": "2025-06-01", "counterparty": "Rho GmbH", "amount": "-2000.00", "currency": "EUR"},
+        {"account_id": "ACC-X", "date": "2025-06-01", "counterparty": "Rho GmbH", "amount": "-2162.00", "currency": "USD"},
+    ]
+    inf = infer_fx_from_ledger(fx_rows, "ACC-X")
+    if inf is None or abs(inf - 1.08) > 0.02:
+        failures.append(f"ledger FX inference failed: {inf}")
+    # Single pair must NOT infer (public-safe)
+    one = infer_fx_from_ledger(fx_rows[:2], "ACC-X")
+    if one is not None:
+        failures.append(f"single pair must not infer FX: {one}")
 
     # Pipeline vs ledger share one CP prefix length
     if RECLASS_CP_PREFIX_LEN != 15:

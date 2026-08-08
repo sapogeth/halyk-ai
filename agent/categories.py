@@ -25,13 +25,14 @@ _RULES: list[tuple[str, list[str]]] = [
         [
             r"purchase of .+ equipment",
             r"\bcapex\b",
+            r"\bppe\b",
+            r"property.?plant.?equipment",
             r"capital expenditure",
             r"construction of",
             r"plant expansion",
             r"transfer of .+ (plant |processing |conveyor )?equipment",
-            # equipment / crane / machinery word families (avoid bare "equipment" —
+            # equipment / machinery / PPE word families (avoid bare "equipment" —
             # that false-positives "equipment yard lease" into CAPEX)
-            r"\b(quayside|harbour|harbor|port)?\s*cranes?\b",
             r"\b(heavy|mobile|lift|grinding|processing|conveyor|plant)\s+equipment\b",
             r"purchase of .{0,40}equipment",
             r"acquisition of (fixed|capital) assets",
@@ -40,9 +41,10 @@ _RULES: list[tuple[str, list[str]]] = [
             r"new production line",
             r"terminal expansion",
             r"upgrade of .+ (plant|facility|equipment)",
-            r"haul truck",
             r"капитальн\w*\s+затрат",
-            r"приобретен\w*\s+(оборудован|основн)",
+            r"приобретен\w*\s+(оборудован|основн|актив|техник)",
+            r"основн\w*\s+средств",
+            r"внеоборотн\w*\s+актив",
             r"строительств\w*",
         ],
     ),
@@ -60,6 +62,7 @@ _RULES: list[tuple[str, list[str]]] = [
             r"\b(rooftop|ground|antenna|warehouse|cold store|retail unit|parking garage|archive premises|spare parts store) lease\b",
             r"\brent for\b",
             r"\bаренд",
+            r"жалдау",  # KZ-ish rent
         ],
     ),
     (
@@ -77,6 +80,8 @@ _RULES: list[tuple[str, list[str]]] = [
             r"\binterest payment\b",
             r"\bfacility interest\b",
             r"процентн\w*\s+(расход|плат|купон)",
+            r"\bпроцентн\w*\b",
+            r"\bкупонн\w*\s+плат",
         ],
     ),
     (
@@ -91,8 +96,11 @@ _RULES: list[tuple[str, list[str]]] = [
             r"\bcrew payroll\b",
             r"\bоплат\w*\s+труд",
             r"\bзаработн",
+            r"\bзарплат",
             r"\bперсонал",
             r"\bвыходн\w*\s+пособи",
+            r"\bвыходн\w*",
+            r"жалақы",  # KZ-ish wages
         ],
     ),
     (
@@ -113,6 +121,8 @@ _RULES: list[tuple[str, list[str]]] = [
             r"\benvironmental emissions tax\b",
             r"\bналог",
             r"\bндс\b",
+            r"\bндфл\b",
+            r"салық",  # KZ-ish tax
         ],
     ),
     (
@@ -143,6 +153,7 @@ _RULES: list[tuple[str, list[str]]] = [
             r"\bкоммунал",
             r"\bэлектроэнерг",
             r"\bводоснабж",
+            r"\butilities\b",
         ],
     ),
     (
@@ -184,6 +195,11 @@ _RULES: list[tuple[str, list[str]]] = [
             r"спонсор",
             r"промо\b",
             r"бренд[- ]?кампан",
+            r"\bbrand(ing)?\b",
+            r"\bcampaign\b",
+            r"приобретен\w*\s+клиент",
+            r"привлечен\w*\s+клиент",
+            r"жарнама",  # KZ-ish ads
         ],
     ),
     (
@@ -200,7 +216,8 @@ _RULES: list[tuple[str, list[str]]] = [
             r"\bstationery\b",
             r"\bcourier\b",
             r"\bjanitorial\b",
-            r"операционн\w*\s+расход",
+            r"\bopex\b",
+            r"операционн\w*\s+(расход|затрат|издерж)",
             r"техническ\w*\s+обслуж",
             r"ремонт\w*\s+(и\s+)?обслуж",
         ],
@@ -226,6 +243,7 @@ _RULES: list[tuple[str, list[str]]] = [
             r"\btransit sales\b",
             r"\bturnaround services sales\b",
             r"\bвыручк",
+            r"реализац",
             r"\bпоступлен\w*\s+от\s+клиент",
         ],
     ),
