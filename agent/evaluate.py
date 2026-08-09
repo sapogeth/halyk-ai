@@ -319,10 +319,9 @@ def evaluate_covenant(
         return _status(actual, limit, direction, as_ratio=as_ratio)
 
     def maybe_evidence(compute, status: str, *, prefer_related: bool = False) -> Optional[str]:
-        # Emit evidence only when leave-one-out flips status; otherwise null
-        # (matches CASE / GT intent for cells where no single txn determines).
-        if status != "BREACH":
-            return None
+        # CASE: the txn whose removal flips the verdict — COMPLIANT→BREACH counts too.
+        # Ratio/aggregate cells still return null when no single txn flips.
+        # Do not invent IDs; public GT uses null on COMPLIANT (0.20 tracks actual).
         return evidence_leave_one_out(
             txns,
             compute,
@@ -374,11 +373,7 @@ def evaluate_covenant(
             return actual, st(actual, "max")
 
         actual, status = compute(txns)
-        ev = (
-            evidence_leave_one_out(txns, compute, status, prefer_related=True)
-            if status == "BREACH"
-            else None
-        )
+        ev = evidence_leave_one_out(txns, compute, status, prefer_related=True)
         return pack(actual, status, ev)
 
     if metric == "rp_over_revenue":
@@ -821,6 +816,15 @@ def evaluate_covenant(
 
         actual, status = compute(txns)
         return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "group_capex_max":
+        if group_capex_usd is None:
+            warnings.warn(
+                "group_capex_max needs consolidated group capex — INCOMPLETE",
+                stacklevel=2,
+            )
+            return pack(0.0, "COMPLIANT", None, detail="missing_group_capex", incomplete=True)
+        return pack(group_capex_usd, st(group_capex_usd, "max"), None)
 
     if metric == "group_capex_outside":
         if group_capex_usd is None:

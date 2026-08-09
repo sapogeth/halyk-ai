@@ -1035,6 +1035,18 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
         metric = "sources_over_uses"
     elif "springing" in low or ("leverage" in low and "финансирован" in low):
         metric = "springing_leverage"
+    elif (
+        "на уровне группы" in low
+        and ("капитальн" in low or "capex" in low)
+        and dollars
+        and not ratios
+        and "за пределами" not in low
+        and "outside the borrower" not in low
+        and "ebitda" not in low
+        and "ебитда" not in low
+    ):
+        # Consolidated group capex $ ceiling (not borrower ledger; not "outside borrower").
+        metric = "group_capex_max"
     elif "капитальных затрат группы" in low or "группы к ebitda" in low:
         if (
             "за пределами" in low
@@ -1393,6 +1405,19 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
             stacklevel=2,
         )
 
+    # Proviso language ("составляет не менее $trigger") must not flip a ceiling test to min.
+    if metric in {
+        "springing_capex_over_revenue",
+        "springing_capex_max",
+        "springing_rp_max",
+        "springing_unrestricted_transfer_max",
+        "group_capex_max",
+        "group_capex_outside",
+        "max_quarter_cat",
+        "max_quarter_revenue_share",
+    }:
+        direction = "max"
+
     return CovenantSpec(
         clause=clause,
         text=text,
@@ -1463,6 +1488,13 @@ def parse_group_capex(text: str) -> Optional[float]:
         text,
         re.I,
     )
+    if not dep_m:
+        # Mashed P&L cell: "Depreciation and amortisation Operating profit (EBIT)…|($20,801,000)"
+        dep_m = re.search(
+            r"Depreciation and amortisation.{0,200}?\(?\$([\d,]+(?:\.\d+)?)\)?",
+            text,
+            re.I,
+        )
     if ppe and dep_m:
         end = float(ppe.group(1).replace(",", ""))
         start = float(ppe.group(2).replace(",", ""))
@@ -1492,6 +1524,12 @@ def parse_group_leverage(text: str) -> Optional[float]:
         text,
         re.I,
     )
+    if not da_m:
+        da_m = re.search(
+            r"Depreciation and amortisation.{0,200}?\(?\$([\d,]+(?:\.\d+)?)\)?",
+            text,
+            re.I,
+        )
     if lt is None or st is None or ebit is None or not da_m:
         return None
     da = float(da_m.group(1).replace(",", ""))
@@ -1517,6 +1555,17 @@ def doc_mentions_company(markdown: str, company: str) -> bool:
     low = markdown.lower()
     hits = sum(1 for t in tokens if t in low)
     return hits >= max(2, len(tokens) - 1)
+
+
+def doc_mentions_company_phrase(markdown: str, company: str) -> bool:
+    """Full normalised borrower name (not just shared sector tokens).
+
+    Token overlap alone binds every 'Grain Holdings' FS to every grain borrower.
+    """
+    phrase = normalize_party(company)
+    if not phrase or len(phrase.split()) < 2:
+        return doc_mentions_company(markdown, company)
+    return phrase in normalize_party(markdown)
 
 
 def parse_kyc_related(kyc_text: str) -> tuple[float, list[str]]:
@@ -1754,12 +1803,24 @@ def assemble_borrowers(
                 pack.related_parties = parties
                 pack.unrestricted_subs = parse_unrestricted_subs(doc.markdown)
 
-    # Link group / consolidated reports by company name mention
+    # Link group / consolidated reports by company name mention.
+    # Loans often say "консолидированной Группы" — that is not a PPE note.
     for doc in docs:
-        if "consolidated" not in doc.markdown.lower() and "консолидирован" not in doc.markdown.lower():
+        if doc.kind == "loan":
+            continue
+        low = doc.markdown.lower()
+        head = low[:2500]
+        if (
+            "consolidated annual report" not in low
+            and "consolidated financial statements" not in low
+            and "консолидированн" not in head
+            and not ("consolidated" in head)
+        ):
             continue
         for pack in packs.values():
-            if not doc_mentions_company(doc.markdown, pack.company):
+            if not pack.company:
+                continue
+            if not doc_mentions_company_phrase(doc.markdown, pack.company):
                 continue
             gc = parse_group_capex(doc.markdown)
             gl = parse_group_leverage(doc.markdown)

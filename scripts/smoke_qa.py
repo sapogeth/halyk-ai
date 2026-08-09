@@ -13,6 +13,7 @@ sys.path.insert(0, str(ROOT))
 
 from agent.categories import (
     CAPEX,
+    CONSULTING,
     FINANCING,
     INTEREST,
     MARKETING,
@@ -29,8 +30,10 @@ from agent.documents import (
     TXN_ID_RE,
     _classify_kind,
     _infer_direction,
+    doc_mentions_company_phrase,
     infer_related_from_counterparties,
     is_obsolete_document,
+    parse_group_capex,
     party_match,
     parse_covenants,
     parse_kyc_related,
@@ -91,6 +94,12 @@ def main() -> int:
         failures.append("RAN equipment purchase should be CAPEX (not OTHER)")
     if classify_row("Network operations and maintenance — full year", -100.0) != OPEX:
         failures.append("network O&M should be OPEX")
+    if classify_row("Начисление ФОТ за декабрь", -100.0) != PAYROLL:
+        failures.append("ФОТ should classify as payroll")
+    if classify_row("Employer social contributions Q2", -100.0) != TAX:
+        failures.append("social contributions should classify as tax (not leftover OTHER)")
+    if classify_row("Ordinary-course management advisory fees", -100.0) != CONSULTING:
+        failures.append("advisory fees (plural) should be consulting")
     if is_obsolete_document(
         "SUPERSEDED — PRIOR-YEAR AGREEMENT (2024). NOT OPERATIVE.\n# CREDIT AGREEMENT\n"
     ) is False:
@@ -424,6 +433,7 @@ def main() -> int:
         or sc["6.1"].metric != "springing_capex_over_revenue"
         or sc["6.1"].limit != 0.32
         or sc["6.1"].springing_trigger != 4_000_000.0
+        or sc["6.1"].direction != "max"
     ):
         failures.append(f"springing capex/revenue parse: {sc.get('6.1')}")
 
@@ -456,6 +466,37 @@ def main() -> int:
         failures.append(f"group capex outside parse: {gl.get('6.1')}")
     if not gl.get("6.2") or gl["6.2"].metric != "unrestricted_transfer_max":
         failures.append(f"unrestricted transfer $ parse: {gl.get('6.2')}")
+
+    grp_max_loan = (
+        "## Статья 6. Финансовые ковенанты\n"
+        "Пункт 6.1 Лимит капитальных затрат на уровне группы. не допускать "
+        "превышения совокупными Капитальными затратами консолидированной Группы "
+        "величины $20,000,000.00. оценивается на уровне консолидированной Группы, "
+        "а не на индивидуальном уровне Заёмщика.\n"
+        "Пункт 6.2 test\n## Статья 7\n"
+    )
+    gm = parse_covenants(grp_max_loan).get("6.1")
+    if not gm or gm.metric != "group_capex_max" or gm.limit != 20_000_000 or gm.direction != "max":
+        failures.append(f"group capex max parse: {gm}")
+    mashed_fs = (
+        "CONSOLIDATED ANNUAL REPORT · DALA GRAIN HOLDINGS JSC\n"
+        "The Group’s principal operating segment is its subsidiary, "
+        "Turkestan Grain Holding JSC.\n"
+        "|Depreciation and amortisation Operating profit (EBIT)|($20,801,000) $397,000|\n"
+        "|Property, plant and equipment Right-of-use assets|"
+        "$137,162,000 $8,104,000|$133,283,000 $7,387,000|\n"
+    )
+    mashed_gc = parse_group_capex(mashed_fs)
+    if mashed_gc is None or abs(mashed_gc - 24_680_000) > 1:
+        failures.append(f"mashed PPE group capex parse: {mashed_gc}")
+    if not doc_mentions_company_phrase(mashed_fs, "Turkestan Grain Holding JSC"):
+        failures.append("group FS must phrase-match subsidiary")
+    if doc_mentions_company_phrase(mashed_fs, "Qyzylorda Grain Logistics JSC"):
+        failures.append("group FS must not bind sibling grain borrower via token overlap")
+    if gm and gm.metric == "group_capex_max":
+        g_ans = evaluate_covenant(gm, [], group_capex_usd=24_680_000.0)
+        if g_ans.status != "BREACH" or abs((g_ans.actual or 0) - 24_680_000) > 1:
+            failures.append(f"group capex max eval: {g_ans}")
 
     cover_loan = (
         "## Статья 6. Финансовые ковенанты\n"
@@ -597,6 +638,22 @@ def main() -> int:
     qrev_ans = evaluate_covenant(qrev["6.1"], qrev_txns)
     if qrev_ans.status != "BREACH" or abs((qrev_ans.actual or 0) - 2_800_000) > 1:
         failures.append(f"min quarter revenue eval: {qrev_ans}")
+
+    # LOO on COMPLIANT: sole revenue txn that keeps a min test above the floor
+    loo_loan = (
+        "## Статья 6. Финансовые ковенанты\n"
+        "Пункт 6.1 Минимальная выручка не менее $5,000,000.00.\n"
+        "Пункт 6.2 test\n## Статья 7\n"
+    )
+    loo_spec = parse_covenants(loo_loan).get("6.1")
+    loo_txns = [
+        Txn("TXN-Z1-0099", "2025-06-01", "A", "Cust", "sales", 5_200_000, "USD", 5_200_000, REVENUE),
+        Txn("TXN-Z1-0100", "2025-06-01", "A", "Op", "opex", -10_000, "USD", -10_000, OPEX),
+    ]
+    if loo_spec:
+        loo_ans = evaluate_covenant(loo_spec, loo_txns)
+        if loo_ans.status != "COMPLIANT" or loo_ans.evidence_txn_id != "TXN-Z1-0099":
+            failures.append(f"COMPLIANT LOO should emit sole revenue flipper: {loo_ans}")
 
     qmk_loan = (
         "## Статья 6. Финансовые ковенанты\n"
