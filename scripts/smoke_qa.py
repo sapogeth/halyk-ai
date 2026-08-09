@@ -18,6 +18,7 @@ from agent.categories import (
     MARKETING,
     OPEX,
     PAYROLL,
+    RENT,
     REVENUE,
     TAX,
     classify_row,
@@ -573,6 +574,141 @@ def main() -> int:
         m_ans = evaluate_covenant(margin_spec, margin_txns)
         if m_ans.status != "COMPLIANT" or abs((m_ans.actual or 0) - 0.75) > 0.02:
             failures.append(f"post-personnel margin eval: {m_ans}")
+
+    qrev_loan = (
+        "## Статья 6. Финансовые ковенанты\n"
+        "Пункт 6.1 Минимальная квартальная выручка. Заёмщик обязуется не допускать "
+        "снижения Выручки за любой финансовый квартал ниже $3,000,000.00. "
+        "Соблюдение проверяется поквартально.\n"
+        "Пункт 6.2 Минимальная выручка за четвёртый квартал не менее $3,500,000.00.\n"
+        "## Статья 7\n"
+    )
+    qrev = parse_covenants(qrev_loan)
+    if not qrev.get("6.1") or qrev["6.1"].metric != "min_quarter_revenue" or qrev["6.1"].limit != 3_000_000:
+        failures.append(f"min quarter revenue parse: {qrev.get('6.1')}")
+    if not qrev.get("6.2") or qrev["6.2"].metric != "revenue_q4_min":
+        failures.append(f"Q4 revenue must stay revenue_q4_min: {qrev.get('6.2')}")
+    qrev_txns = [
+        Txn("TXN-Z1-0001", "2025-02-01", "A", "Cust", "sales", 3_200_000, "USD", 3_200_000, REVENUE),
+        Txn("TXN-Z1-0002", "2025-05-01", "A", "Cust", "sales", 3_100_000, "USD", 3_100_000, REVENUE),
+        Txn("TXN-Z1-0003", "2025-08-01", "A", "Cust", "sales", 3_100_000, "USD", 3_100_000, REVENUE),
+        Txn("TXN-Z1-0004", "2025-11-01", "A", "Cust", "sales", 2_800_000, "USD", 2_800_000, REVENUE),
+    ]
+    qrev_ans = evaluate_covenant(qrev["6.1"], qrev_txns)
+    if qrev_ans.status != "BREACH" or abs((qrev_ans.actual or 0) - 2_800_000) > 1:
+        failures.append(f"min quarter revenue eval: {qrev_ans}")
+
+    qmk_loan = (
+        "## Статья 6. Финансовые ковенанты\n"
+        "Пункт 6.1 Квартальный лимит маркетинговых расходов. не допускать превышения "
+        "Маркетинговыми расходами в любом отдельном финансовом квартале величины "
+        "$300,000.00. определяющим является наибольший квартальный итог.\n"
+        "Пункт 6.2 test\n## Статья 7\n"
+    )
+    qmk = parse_covenants(qmk_loan).get("6.1")
+    if (
+        not qmk
+        or qmk.metric != "max_quarter_cat"
+        or qmk.num_cat != MARKETING
+        or qmk.limit != 300_000
+    ):
+        failures.append(f"max quarter marketing parse: {qmk}")
+    qmk_txns = [
+        Txn("TXN-Z1-0010", "2025-02-01", "A", "Ads", "promo", -200_000, "USD", -200_000, MARKETING),
+        Txn("TXN-Z1-0011", "2025-08-01", "A", "Ads", "promo", -341_000, "USD", -341_000, MARKETING),
+        Txn("TXN-Z1-0012", "2025-11-01", "A", "Ads", "promo", -190_000, "USD", -190_000, MARKETING),
+    ]
+    if qmk and qmk.metric == "max_quarter_cat":
+        qmk_ans = evaluate_covenant(qmk, qmk_txns)
+        if qmk_ans.status != "BREACH" or abs((qmk_ans.actual or 0) - 341_000) > 1:
+            failures.append(f"max quarter marketing eval: {qmk_ans}")
+
+    ebitdar_loan = (
+        "## Статья 6. Финансовые ковенанты\n"
+        "Пункт 6.1 Минимальный коэффициент покрытия постоянных платежей не ниже 1.50x. "
+        "означает EBITDAR (EBITDA плюс совокупные расходы по аренде), делённую на "
+        "Постоянные платежи, где Постоянные платежи включают Процентные расходы плюс "
+        "совокупные расходы по аренде.\n"
+        "Пункт 6.2 test\n## Статья 7\n"
+    )
+    ebitdar_spec = parse_covenants(ebitdar_loan).get("6.1")
+    if not ebitdar_spec or ebitdar_spec.metric != "ebitdar_fixed_charge" or ebitdar_spec.limit != 1.5:
+        failures.append(f"EBITDAR fixed-charge parse: {ebitdar_spec}")
+    ebitdar_txns = [
+        Txn("TXN-Z1-0002", "2025-06-01", "A", "Cust", "sales", 3_000_000, "USD", 3_000_000, REVENUE),
+        Txn("TXN-Z1-0003", "2025-06-01", "A", "Op", "opex", -1_000_000, "USD", -1_000_000, OPEX),
+        Txn("TXN-Z1-0004", "2025-06-01", "A", "Bank", "interest", -1_700_000, "USD", -1_700_000, INTEREST),
+        Txn("TXN-Z1-0005", "2025-06-01", "A", "LL", "rent", -1_200_000, "USD", -1_200_000, RENT),
+    ]
+    # EBITDA 2.0m; EBITDAR/(int+rent) = 3.2/2.9 ≈ 1.10 → BREACH vs 1.50
+    if ebitdar_spec and ebitdar_spec.metric == "ebitdar_fixed_charge":
+        ebitdar_ans = evaluate_covenant(ebitdar_spec, ebitdar_txns)
+        if ebitdar_ans.status != "BREACH" or abs((ebitdar_ans.actual or 0) - 1.10) > 0.03:
+            failures.append(f"EBITDAR fixed-charge eval: {ebitdar_ans}")
+
+    basket_loan = (
+        "## Статья 6. Финансовые ковенанты\n"
+        "Пункт 6.1 Лимит общей разрешённой долговой корзины. не допускать превышения "
+        "совокупной суммой основного долга, привлечённого в рамках корзины, величины "
+        "$2,500,000.00. суммируются все процентные заимствования.\n"
+        "Пункт 6.2 test\n## Статья 7\n"
+    )
+    basket = parse_covenants(basket_loan).get("6.1")
+    if (
+        not basket
+        or basket.metric != "cat_max"
+        or basket.num_cat != FINANCING
+        or basket.limit != 2_500_000
+    ):
+        failures.append(f"debt basket parse: {basket}")
+    basket_txns = [
+        Txn("TXN-Z1-0001", "2025-02-01", "A", "Bank", "draw", 1_340_000, "USD", 1_340_000, FINANCING),
+        Txn("TXN-Z1-0004", "2025-06-01", "A", "Bank", "interest", -12_000_000, "USD", -12_000_000, INTEREST),
+    ]
+    if basket and basket.metric == "cat_max":
+        basket_ans = evaluate_covenant(basket, basket_txns)
+        if basket_ans.status != "COMPLIANT" or abs((basket_ans.actual or 0) - 1_340_000) > 1:
+            failures.append(f"debt basket must use principal not interest: {basket_ans}")
+
+    fiscal_loan = (
+        "## Статья 6. Финансовые ковенанты\n"
+        "Пункт 6.1 Maximum Fiscal Burden Ratio. Совокупные налоги и уплаченные проценты "
+        "выраженные в виде доли от выручки не должны превышать 0.23x.\n"
+        "Пункт 6.2 test\n## Статья 7\n"
+    )
+    fiscal = parse_covenants(fiscal_loan).get("6.1")
+    if not fiscal or fiscal.metric != "tax_interest_over_revenue" or fiscal.limit != 0.23:
+        failures.append(f"fiscal burden parse: {fiscal}")
+    fiscal_txns = [
+        Txn("TXN-Z1-0002", "2025-06-01", "A", "Cust", "sales", 1_000_000, "USD", 1_000_000, REVENUE),
+        Txn("TXN-Z1-0006", "2025-06-01", "A", "Tax", "cit", -90_000, "USD", -90_000, TAX),
+        Txn("TXN-Z1-0004", "2025-06-01", "A", "Bank", "interest", -120_000, "USD", -120_000, INTEREST),
+    ]
+    if fiscal and fiscal.metric == "tax_interest_over_revenue":
+        fiscal_ans = evaluate_covenant(fiscal, fiscal_txns)
+        if fiscal_ans.status != "COMPLIANT" or abs((fiscal_ans.actual or 0) - 0.21) > 0.02:
+            failures.append(f"fiscal burden eval: {fiscal_ans}")
+
+    capint_rev_loan = (
+        "## Статья 6. Финансовые ковенанты\n"
+        "Пункт 6.1 Максимальная капиталоёмкость. отношение Капитальных затрат к Выручке "
+        "не превышать 0.18x.\n"
+        "Пункт 6.2 Maximum Capital Intensity Ratio. коэффициент капиталоёмкости означает "
+        "отношение совокупных капитальных затрат к сумме операционных расходов и арендных "
+        "платежей не превышать 0.42x.\n"
+        "## Статья 7\n"
+    )
+    capint = parse_covenants(capint_rev_loan)
+    c61, c62 = capint.get("6.1"), capint.get("6.2")
+    if (
+        not c61
+        or c61.metric != "cat_over_cat"
+        or c61.num_cat != CAPEX
+        or c61.den_cat != REVENUE
+    ):
+        failures.append(f"capex/revenue intensity parse: {c61}")
+    if not c62 or c62.metric != "capital_intensity":
+        failures.append(f"public-style capital intensity must stay: {c62}")
 
     if party_match("Taraz Digital Holdings LLP", ["Taraz Digital Ventures LLP"]):
         failures.append("Ventures must not fuzzy-match sibling Holdings")

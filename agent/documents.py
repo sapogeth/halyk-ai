@@ -977,7 +977,12 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
     ):
         metric = "springing_unrestricted_transfer_max"
     elif "capital intensity" in low or "капиталоёмкост" in low:
-        metric = "capital_intensity"
+        # Public P1: capex / (opex + rent). Private wording may define capex / revenue.
+        if re.search(r"к\s+выручк", low) or "to revenue" in low:
+            metric = "cat_over_cat"
+            num_cat, den_cat = CAPEX, REVENUE
+        else:
+            metric = "capital_intensity"
     elif (
         "досрочного погашения" in low
         or "excess cash flow" in low
@@ -1080,6 +1085,22 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
         and ("минимальн" in low or "не допускать снижения" in low or "ниже $" in low or "ниже величины" in low)
     ):
         metric = "min_quarter_ebitda"
+    elif (
+        ("квартальн" in low or "любой финансовый квартал" in low)
+        and ("выручк" in low or "revenue" in low)
+        and (
+            "минимальн" in low
+            or "не допускать снижения" in low
+            or "не ниже" in low
+            or "не менее" in low
+        )
+        and "ebitda" not in low
+        and "ебитда" not in low
+        and "четвёрт" not in low
+        and "четверт" not in low
+        and "q4" not in low
+    ):
+        metric = "min_quarter_revenue"
     elif "запас покрытия постоянных" in low or (
         "выручк" in low
         and "оплату труда" in low
@@ -1113,6 +1134,64 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
         "накладных расходов" in low and "наибольш" in low and "вычетом" not in low
     ):
         metric = "max_overhead_line"
+    elif (
+        "ebitdar" in low
+        or "покрытия постоянных платежей" in low
+        or (
+            ("ebitda" in low or "ебитда" in low)
+            and "аренд" in low
+            and "процентн" in low
+            and "плюс" in low
+            and ("постоянн" in low or "fixed charge" in low)
+        )
+    ):
+        metric = "ebitdar_fixed_charge"
+    elif (
+        "долговой корзин" in low
+        or "разрешённой долговой" in low
+        or "разрешенной долговой" in low
+        or ("основного долга" in low and "привлеч" in low)
+        or "процентные заимствования" in low
+        or "interest-bearing borrowing" in low
+    ):
+        metric = "cat_max"
+        num_cat = FINANCING
+    elif (
+        (
+            "fiscal burden" in low
+            or (
+                "налог" in low
+                and (
+                    "уплаченные проценты" in low
+                    or "процентные расходы" in low
+                    or "interest paid" in low
+                    or "paid interest" in low
+                )
+            )
+        )
+        and ("выручк" in low or "revenue" in low)
+        and (ratios or percents)
+    ):
+        metric = "tax_interest_over_revenue"
+    elif (
+        (
+            "любом отдельном финансовом квартале" in low
+            or "квартальный лимит" in low
+            or (
+                "наибольш" in low
+                and "квартал" in low
+                and ("итог" in low or "величин" in low)
+            )
+        )
+        and dollars
+        and not ratios
+        and "ebitda" not in low
+        and "ебитда" not in low
+    ):
+        q_hits = [c for _, c in _category_hits(low) if c not in {REVENUE, EBITDA_TOKEN}]
+        if q_hits:
+            metric = "max_quarter_cat"
+            num_cat = q_hits[0]
     elif "связан" in low or "related-party" in low or "аффилирован" in low:
         if re.search(r"(\d+(?:\.\d+)?)\s*x\s+.*(операционн|opex)", low):
             metric = "rp_over_opex"
@@ -1177,6 +1256,8 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
         "prepay_sweep_dual",
         "dual_threshold",
         "rev_residual_margin",
+        "ebitdar_fixed_charge",
+        "tax_interest_over_revenue",
     }
     limit = None
     springing_trigger = None

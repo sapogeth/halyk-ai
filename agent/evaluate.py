@@ -64,6 +64,8 @@ RATIO_METRICS = {
     "ebitda_over_fixed_overhead",
     "prepay_sweep_dual",
     "rev_residual_margin",
+    "ebitdar_fixed_charge",
+    "tax_interest_over_revenue",
 }
 
 
@@ -172,6 +174,19 @@ def _revenue_by_quarter(ts: list[Txn]) -> dict[str, float]:
             continue
         q = _quarter_key(t.date)
         by[q] = by.get(q, 0.0) + t.amount_usd
+    return by
+
+
+def _cat_expense_by_quarter(ts: list[Txn], cat: str) -> dict[str, float]:
+    by: dict[str, float] = {}
+    for t in ts:
+        if t.excluded or t.category != cat:
+            continue
+        q = _quarter_key(t.date)
+        if t.amount_usd < 0:
+            by[q] = by.get(q, 0.0) + abs(t.amount_usd)
+        elif t.amount_usd > 0:
+            by[q] = by.get(q, 0.0) - abs(t.amount_usd)
     return by
 
 
@@ -717,6 +732,45 @@ def evaluate_covenant(
             by_q = _rev_opex_by_quarter(ts)
             actual = min(by_q.values()) if by_q else 0.0
             return actual, st(actual, "min")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "min_quarter_revenue":
+        def compute(ts):
+            by_q = _revenue_by_quarter(ts)
+            actual = min(by_q.values()) if by_q else 0.0
+            return actual, st(actual, "min")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "max_quarter_cat" and spec.num_cat:
+        def compute(ts):
+            by_q = _cat_expense_by_quarter(ts, spec.num_cat)
+            actual = max(by_q.values()) if by_q else 0.0
+            return actual, st(actual, "max")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "ebitdar_fixed_charge":
+        def compute(ts):
+            rent = covenant_rent(ts)
+            interest = sum_cat(ts, INTEREST, True)
+            den = interest + rent
+            actual = ((ebitda(ts) + rent) / den) if den else 0.0
+            return actual, st(actual, "min")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "tax_interest_over_revenue":
+        def compute(ts):
+            rev = _revenue_pos(ts)
+            num = sum_net_expense(ts, TAX) + sum_cat(ts, INTEREST, True)
+            actual = (num / rev) if rev else 0.0
+            return actual, st(actual, "max")
 
         actual, status = compute(txns)
         return pack(actual, status, maybe_evidence(compute, status))
