@@ -375,6 +375,87 @@ def main() -> int:
         failures.append(f"Capital vehicle without token overlap should infer: {inferred_cap}")
     if any("Printing Holdings" in x for x in inferred_cap):
         failures.append(f"Holdings vendor without overlap must not infer: {inferred_cap}")
+
+    novel_loan = (
+        "## Статья 6. Финансовые ковенанты\n"
+        "Пункт 6.1 Минимальная квартальная EBITDA. Заёмщик обязуется не допускать "
+        "снижения EBITDA за любой финансовый квартал ниже $600,000.00. EBITDA "
+        "определяется как Выручка за квартал за вычетом Операционных расходов.\n"
+        "Пункт 6.2 Максимальное отношение капитальных затрат к EBITDA не превышало 0.70x.\n"
+        "Пункт 6.3 Минимальная выручка за вычетом капитальных затрат не менее $6,000,000.00.\n"
+        "Пункт 6.4 Максимальные совокупные расходы на содержание помещений не превышали "
+        "$700,000.00. Совокупные расходы на содержание помещений означают сумму всех "
+        "Арендных платежей, Коммунальных услуг и Страховых премий.\n"
+        "## Статья 7\n"
+    )
+    novel = parse_covenants(novel_loan)
+    if not novel.get("6.1") or novel["6.1"].metric != "min_quarter_ebitda":
+        failures.append(f"min quarter EBITDA parse: {novel.get('6.1')}")
+    if not novel.get("6.2") or novel["6.2"].metric != "cat_over_cat":
+        failures.append(f"capex/EBITDA ratio parse: {novel.get('6.2')}")
+    elif novel["6.2"].num_cat != CAPEX:
+        failures.append(f"capex/EBITDA num_cat: {novel['6.2']}")
+    if not novel.get("6.3") or novel["6.3"].metric != "revenue_minus_capex":
+        failures.append(f"revenue minus capex parse: {novel.get('6.3')}")
+    if not novel.get("6.4") or novel["6.4"].metric != "premises_occupancy_max":
+        failures.append(f"premises occupancy parse: {novel.get('6.4')}")
+
+    spring_cap = (
+        "## Статья 6. Финансовые ковенанты\n"
+        "Пункт 6.1 Условный лимит капиталоёмкости. Если Выручка за любой финансовый "
+        "квартал окажется менее $4,000,000.00, то отношение Капитальных затрат к "
+        "Выручке не должно превышать 0.32x.\n"
+        "Пункт 6.2 test\n## Статья 7\n"
+    )
+    sc = parse_covenants(spring_cap)
+    if (
+        not sc.get("6.1")
+        or sc["6.1"].metric != "springing_capex_over_revenue"
+        or sc["6.1"].limit != 0.32
+        or sc["6.1"].springing_trigger != 4_000_000.0
+    ):
+        failures.append(f"springing capex/revenue parse: {sc.get('6.1')}")
+
+    sweep_loan = (
+        "## Статья 6. Финансовые ковенанты\n"
+        "Пункт 6.1 Условие досрочного погашения за счёт денежного потока. "
+        "(a) отношение Общего долга к EBITDA превышает 3.00x; либо (b) "
+        "Коэффициент покрытия обслуживания долга составляет менее 1.30x.\n"
+        "Пункт 6.2 test\n## Статья 7\n"
+    )
+    sw = parse_covenants(sweep_loan)
+    if (
+        not sw.get("6.1")
+        or sw["6.1"].metric != "prepay_sweep_dual"
+        or sw["6.1"].limit != 1.30
+        or sw["6.1"].springing_trigger != 3.0
+    ):
+        failures.append(f"prepay sweep dual parse: {sw.get('6.1')}")
+
+    grp_loan = (
+        "## Статья 6. Финансовые ковенанты\n"
+        "Пункт 6.1 Лимит капитальных затрат Группы за пределами Заёмщика не "
+        "превышать $20,000,000.00.\n"
+        "Пункт 6.2 Запрет передачи активов неограниченным дочерним организациям "
+        "на сумму, превышающую $250,000.00.\n"
+        "## Статья 7\n"
+    )
+    gl = parse_covenants(grp_loan)
+    if not gl.get("6.1") or gl["6.1"].metric != "group_capex_outside":
+        failures.append(f"group capex outside parse: {gl.get('6.1')}")
+    if not gl.get("6.2") or gl["6.2"].metric != "unrestricted_transfer_max":
+        failures.append(f"unrestricted transfer $ parse: {gl.get('6.2')}")
+
+    cover_loan = (
+        "## Статья 6. Финансовые ковенанты\n"
+        "Пункт 6.1 Минимальный запас покрытия постоянных расходов не менее "
+        "$1,200,000.00. Запас означает Выручку за вычетом Операционных расходов, "
+        "Расходов на оплату труда и Арендных платежей.\n"
+        "Пункт 6.2 test\n## Статья 7\n"
+    )
+    cv = parse_covenants(cover_loan)
+    if not cv.get("6.1") or cv["6.1"].metric != "fixed_cost_cover":
+        failures.append(f"fixed cost cover parse: {cv.get('6.1')}")
     if party_match("Taraz Digital Holdings LLP", ["Taraz Digital Ventures LLP"]):
         failures.append("Ventures must not fuzzy-match sibling Holdings")
     if not party_match("Taraz Digital Ventures L.L.P.", ["Taraz Digital Ventures LLP"]):

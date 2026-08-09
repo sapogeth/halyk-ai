@@ -710,6 +710,18 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
     ):
         metric = "financing_occupancy_max"
     elif (
+        "условный лимит капиталоёмкост" in low
+        or ("капитальных затрат к выручке" in low and "квартал" in low)
+        or (
+            "если" in low
+            and "выручк" in low
+            and "квартал" in low
+            and ("капитальн" in low or "капиталоёмк" in low)
+            and (ratios or percents)
+        )
+    ):
+        metric = "springing_capex_over_revenue"
+    elif (
         "quarterly revenue concentration" in low
         or ("any single fiscal quarter" in low and "revenue" in low)
         or (
@@ -726,11 +738,6 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
     ):
         metric = "cat_over_cat"
         num_cat, den_cat = CAPEX, REVENUE
-    elif (
-        "условный лимит капиталоёмкост" in low
-        or ("капитальных затрат к выручке" in low and "квартал" in low)
-    ):
-        metric = "springing_capex_over_revenue"
     elif (
         "условный лимит капитальных затрат" in low
         or ("условный лимит капитальных" in low)
@@ -752,6 +759,12 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
         metric = "springing_unrestricted_transfer_max"
     elif "capital intensity" in low or "капиталоёмкост" in low:
         metric = "capital_intensity"
+    elif (
+        "досрочного погашения" in low
+        or "excess cash flow" in low
+        or "свободного денежного потока" in low
+    ):
+        metric = "prepay_sweep_dual"
     elif (
         "dscr" in low
         or "debt service coverage" in low
@@ -797,15 +810,65 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
     elif "springing" in low or ("leverage" in low and "финансирован" in low):
         metric = "springing_leverage"
     elif "капитальных затрат группы" in low or "группы к ebitda" in low:
-        metric = "group_capex_over_ebitda"
+        if (
+            "за пределами" in low
+            or "вне заёмщик" in low
+            or "outside the borrower" in low
+            or (dollars and not ratios and "ebitda" not in low and "ебитда" not in low)
+        ):
+            metric = "group_capex_outside"
+        else:
+            metric = "group_capex_over_ebitda"
     elif "неограниченным дочерн" in low or ("переданных" in low and "дочерн" in low):
-        metric = "unrestricted_sub_transfer_ratio"
+        if dollars and not ratios and not percents:
+            metric = "unrestricted_transfer_max"
+        else:
+            metric = "unrestricted_sub_transfer_ratio"
     elif "налогов и коммунальных" in low or "налоговой и коммунальной" in low:
         metric = "tax_util_over_ebitda"
     elif "совокупн" in low and "обязательств" in low and "персонал" in low:
         metric = "payroll_obligations_max"
+    elif (
+        "содержание помещений" in low
+        and dollars
+        and not ratios
+        and not re.search(r"отношени[ея]", low)
+        and "страховое покрытие" not in low
+    ) or (
+        "арендн" in low
+        and "коммунал" in low
+        and "страхов" in low
+        and dollars
+        and not ratios
+        and ("совокупн" in low or "occupancy" in low)
+        and not re.search(r"отношени[ея]", low)
+        and "страховое покрытие" not in low
+    ):
+        metric = "premises_occupancy_max"
+    elif "fixed overhead cover" in low or (
+        "отношение" in low
+        and ("ebitda" in low or "ебитда" in low)
+        and "overhead" in low
+    ):
+        metric = "ebitda_over_fixed_overhead"
     elif "страховых премий" in low or "страховое покрытие" in low:
         metric = "insurance_over_rent_util"
+    elif (
+        ("квартальн" in low or "любой финансовый квартал" in low)
+        and ("ebitda" in low or "ебитда" in low)
+        and ("минимальн" in low or "не допускать снижения" in low or "ниже $" in low or "ниже величины" in low)
+    ):
+        metric = "min_quarter_ebitda"
+    elif "запас покрытия постоянных" in low or (
+        "выручк" in low
+        and "оплату труда" in low
+        and "арендн" in low
+        and "операционн" in low
+        and ("вычетом" in low or "запас" in low)
+    ):
+        metric = "fixed_cost_cover"
+    elif "вычетом капитальн" in low or "выручка за вычетом капитальных" in low:
+        metric = "revenue_minus_capex"
     elif "ebitda" in low and "выручк" in low and ("рентабельн" in low or "скорректирован" in low):
         metric = "ebitda_margin"
     elif "вычетом наибольш" in low and "выручк" in low:
@@ -841,7 +904,13 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
             metric = "revenue_q4_min"
         else:
             metric = "revenue_min"
-    elif "капитальные затраты" in low and ("максимальн" in low or "не превыша" in low or "не вправе" in low):
+    elif (
+        ("капитальные затраты" in low or "капитальных затрат" in low)
+        and ("максимальн" in low or "не превыша" in low or "не вправе" in low)
+        and not re.search(r"отношени[ея]", low)
+        and "ebitda" not in low
+        and "ебитда" not in low
+    ):
         metric = "capex_max"
 
     if metric == "unknown":
@@ -872,6 +941,8 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
         "leverage_fin_ebitda",
         "max_quarter_revenue_share",
         "springing_capex_over_revenue",
+        "ebitda_over_fixed_overhead",
+        "prepay_sweep_dual",
     }
     limit = None
     springing_trigger = None
@@ -946,6 +1017,18 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
             springing_trigger = ratios[0]
     elif metric == "financing_occupancy_max" and percents:
         limit = percents[0]
+    elif metric == "prepay_sweep_dual":
+        lev_m = re.search(r"(?:превышает|exceeds)\s*([\d][\d\s,.]*)\s*x", text, re.I)
+        dscr_m = re.search(r"(?:менее|less than|below)\s*([\d][\d\s,.]*)\s*x", text, re.I)
+        if dscr_m:
+            limit = parse_numeric_token(dscr_m.group(1))
+        elif ratios:
+            limit = ratios[-1]
+        if lev_m:
+            springing_trigger = parse_numeric_token(lev_m.group(1))
+        elif len(ratios) >= 2:
+            springing_trigger = ratios[0]
+        direction = "min"
 
     trigger_metrics = {
         "springing_leverage",

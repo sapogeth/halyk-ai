@@ -1,6 +1,7 @@
 """Covenant evaluation + evidence txn selection."""
 from __future__ import annotations
 
+import re
 import warnings
 from dataclasses import dataclass
 from typing import Optional
@@ -11,13 +12,14 @@ from agent.categories import (
     FINANCING,
     INSURANCE,
     INTEREST,
+    OPEX,
     PAYROLL,
     RENT,
     REVENUE,
     TAX,
     UTILITIES,
 )
-from agent.documents import EBITDA_TOKEN, CovenantSpec, is_unrestricted_sub
+from agent.documents import EBITDA_TOKEN, CovenantSpec, is_unrestricted_sub, parse_numeric_token
 from agent.ledger import (
     Txn,
     covenant_opex,
@@ -59,6 +61,8 @@ RATIO_METRICS = {
     "leverage_fin_ebitda",
     "max_quarter_revenue_share",
     "springing_capex_over_revenue",
+    "ebitda_over_fixed_overhead",
+    "prepay_sweep_dual",
 }
 
 
@@ -168,6 +172,39 @@ def _revenue_by_quarter(ts: list[Txn]) -> dict[str, float]:
         q = _quarter_key(t.date)
         by[q] = by.get(q, 0.0) + t.amount_usd
     return by
+
+
+def _rev_opex_by_quarter(ts: list[Txn]) -> dict[str, float]:
+    """Quarterly EBITDA as defined in min-quarter covenants: revenue − opex."""
+    rev: dict[str, float] = {}
+    opex: dict[str, float] = {}
+    for t in ts:
+        if t.excluded:
+            continue
+        q = _quarter_key(t.date)
+        if t.category == REVENUE and t.amount_usd > 0:
+            rev[q] = rev.get(q, 0.0) + t.amount_usd
+        elif t.category == OPEX:
+            if t.amount_usd < 0:
+                opex[q] = opex.get(q, 0.0) + abs(t.amount_usd)
+            elif t.amount_usd > 0:
+                opex[q] = opex.get(q, 0.0) - abs(t.amount_usd)
+    out: dict[str, float] = {}
+    for q in set(rev) | set(opex):
+        out[q] = rev.get(q, 0.0) - max(opex.get(q, 0.0), 0.0)
+    return out
+
+
+def _rp_consulting_basket(text: str) -> float:
+    m = re.search(
+        r"(?:разрешённ\w*\s+корзин\w*|permitted basket).{0,60}?\$\s*([\d][\d\s,]*(?:\.\d+)?)",
+        text or "",
+        re.I,
+    )
+    if not m:
+        return 0.0
+    val = parse_numeric_token(m.group(1))
+    return val or 0.0
 
 
 def _unrestricted_transfer_usd(ts: list[Txn], unrestricted_subs: list[str]) -> float:
@@ -294,7 +331,7 @@ def evaluate_covenant(
             return actual, st(actual, "min")
 
         actual, status = compute(txns)
-        return pack(actual, status, None)
+        return pack(actual, status, maybe_evidence(compute, status))
 
     if metric == "revenue_q4_min":
         def compute(ts):
@@ -306,11 +343,18 @@ def evaluate_covenant(
             return actual, st(actual, "min")
 
         actual, status = compute(txns)
-        return pack(actual, status, None)
+        return pack(actual, status, maybe_evidence(compute, status))
 
     if metric == "related_party_max":
+        basket = _rp_consulting_basket(spec.text)
+
         def compute(ts):
-            actual, _ = sum_related_payments(ts)
+            actual, items = sum_related_payments(ts)
+            if basket > 0:
+                consult = sum(
+                    abs(t.amount_usd) for t in items if t.category == CONSULTING
+                )
+                actual = max(0.0, actual - min(consult, basket))
             return actual, st(actual, "max")
 
         actual, status = compute(txns)
@@ -347,7 +391,7 @@ def evaluate_covenant(
             return actual, st(actual, "max")
 
         actual, status = compute(txns)
-        return pack(actual, status, None)
+        return pack(actual, status, maybe_evidence(compute, status))
 
     if metric == "interest_cover":
         def compute(ts):
@@ -544,7 +588,12 @@ def evaluate_covenant(
         rp, _ = sum_related_payments(txns)
         if lev <= trigger + 1e-12:
             return pack(rp, "COMPLIANT", None, detail="not_sprung")
-        return pack(rp, st(rp, "max"), None)
+
+        def compute(ts):
+            actual, _ = sum_related_payments(ts)
+            return actual, st(actual, "max")
+
+        return pack(rp, st(rp, "max"), maybe_evidence(compute, st(rp, "max"), prefer_related=True))
 
     if metric == "springing_unrestricted_transfer_max":
         trigger = spec.springing_trigger
@@ -662,6 +711,99 @@ def evaluate_covenant(
         actual, status = compute(txns)
         return pack(actual, status, None)
 
+    if metric == "min_quarter_ebitda":
+        def compute(ts):
+            by_q = _rev_opex_by_quarter(ts)
+            actual = min(by_q.values()) if by_q else 0.0
+            return actual, st(actual, "min")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "fixed_cost_cover":
+        def compute(ts):
+            rev = _revenue_pos(ts)
+            actual = (
+                rev
+                - sum_net_expense(ts, OPEX)
+                - sum_net_expense(ts, PAYROLL)
+                - covenant_rent(ts)
+            )
+            return actual, st(actual, "min")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "revenue_minus_capex":
+        def compute(ts):
+            actual = _revenue_pos(ts) - sum_cat(ts, CAPEX, True)
+            return actual, st(actual, "min")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "premises_occupancy_max":
+        def compute(ts):
+            actual = (
+                covenant_rent(ts)
+                + sum_net_expense(ts, UTILITIES)
+                + sum_cat(ts, INSURANCE, True)
+            )
+            return actual, st(actual, "max")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "ebitda_over_fixed_overhead":
+        def compute(ts):
+            den = (
+                covenant_rent(ts)
+                + sum_net_expense(ts, UTILITIES)
+                + sum_cat(ts, INSURANCE, True)
+            )
+            actual = (ebitda(ts) / den) if den else 0.0
+            return actual, st(actual, "min")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "group_capex_outside":
+        if group_capex_usd is None:
+            warnings.warn(
+                "group_capex_outside needs consolidated group capex — INCOMPLETE",
+                stacklevel=2,
+            )
+            return pack(0.0, "COMPLIANT", None, detail="missing_group_capex", incomplete=True)
+        borrower_capex = sum_cat(txns, CAPEX, True)
+        actual = max(group_capex_usd - borrower_capex, 0.0)
+        return pack(actual, st(actual, "max"), None)
+
+    if metric == "unrestricted_transfer_max":
+        def compute(ts):
+            actual = _unrestricted_transfer_usd(ts, unrestricted_subs)
+            return actual, st(actual, "max")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "prepay_sweep_dual":
+        lev_cap = spec.springing_trigger
+
+        def compute(ts):
+            e = ebitda(ts)
+            interest = sum_cat(ts, INTEREST, True)
+            principal = _fin_principal_repaid(ts)
+            den = interest + principal
+            dscr = (e / den) if den else 0.0
+            lev = (_fin_inflows(ts) / e) if e else 0.0
+            breached = dscr + 1e-9 < (limit or 0)
+            if lev_cap is not None and lev > lev_cap + 1e-12:
+                breached = True
+            return dscr, "BREACH" if breached else "COMPLIANT"
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
     if metric == "cat_over_cat" and spec.num_cat and spec.den_cat:
         def _cat_amount(ts, cat: str) -> float:
             if cat == EBITDA_TOKEN:
@@ -708,7 +850,7 @@ def evaluate_covenant(
             return actual, st(actual, "max")
 
         actual, status = compute(txns)
-        return pack(actual, status, None)
+        return pack(actual, status, maybe_evidence(compute, status))
 
     if metric == "cat_min" and spec.num_cat:
         def compute(ts):
