@@ -4,9 +4,11 @@
 
 A rule-based agent that reads hashed PDFs + a shared ledger and fills each covenant cell in `submission.json`: `status`, `actual`, `evidence_txn_id`.
 
-It is **pdf-inspector + deterministic rules**, not RAG and not an LLM. Same inputs → same file. No model API key.
+It is **pdf-inspector + deterministic rules**, not an LLM. Same inputs → same file. No model API key.
 
 Public smoke: `scripts/smoke_qa.py` → **36 / 36**. Cells are produced by `run_agent.py`, not hand-edited.
+
+**Jury:** score the uploaded `submission.json` in this repo (last `--dataset` run). Cloning and running the public example with `--out submission.json` overwrites that file with the public 36-cell set. Use `--out /tmp/public.json` for a local public check.
 
 Challenge: [Halyk AI Challenge](https://halykbank.kz/other/agentic-challenge) · repo: [sapogeth/halyk-ai](https://github.com/sapogeth/halyk-ai)
 
@@ -30,9 +32,23 @@ Local scorer (`--score` / `score_submission`) is the **unweighted** cell sum fro
 |---|---|---|
 | `status` | 0.50 | Exact `COMPLIANT` / `BREACH` |
 | `actual` | 0.30 | Linear decay; 0 at 5% relative error |
-| `evidence_txn_id` | 0.20 | Exact txn id. If the key is `null`, these 0.20 track `actual` accuracy — emitted id is ignored |
+| `evidence_txn_id` | 0.20 | Exact txn id. If the GT key is `null`, any emitted value is accepted and these 0.20 track `actual` accuracy |
 
 `null` evidence is valid scoring behaviour for ratios and aggregates. It is not a missing field.
+
+---
+
+## What the agent decides
+
+Per the official brief, each cell is a current-document + ledger computation — not a retrieval answer.
+
+1. **Current docs.** Among opaque hashes, type each PDF and keep the operative loan (drop RU/EN obsolete stamps). Attach KYC, final auditor / AUP, treasury memos, consolidated FS to the borrower via `account_id` / company phrase.
+2. **Facts.** Parse numbered clauses into a metric + limit (including dual AND/OR tests). Read KYC related names. Apply final auditor reclass / exclusions / FX pairs. Interim worksheets: exclusions only.
+3. **Ledger join.** Map `TXN-<scenario>-…` → template key. Classify rows from **description** (not txn-id infix). Convert EUR on this account only. Flag related counterparties.
+4. **Covenants.** Compute the stated test: full year vs quarter / Q4, EBITDAR-style cover, principal vs interest expense, group PPE capex vs borrower ledger, post-personnel margin, springing triggers.
+5. **Evidence.** Leave-one-out: emit a `TXN-*` id only if removing that one row flips `COMPLIANT` ↔ `BREACH`. Otherwise `null`.
+
+Unparseable limit, missing springing trigger, unknown metric, or a formula that needs a balance sheet → cell left **INCOMPLETE** (template nulls).
 
 ---
 
@@ -57,10 +73,10 @@ master_ledger*.csv  →  describe-based categories + USD + related flags
 |---|---|
 | Extract | `pdf-inspector==0.2.6` → `_cache_extract/<stem>.md`. Scans / empty extracts may run local OCR (`pypdfium2` + system tesseract) → `*.ocr.md`. |
 | Classify docs | Header/body heuristics: current loan vs obsolete, KYC, final AUP / auditor notes, interim worksheets, treasury memos, consolidated FS. Filenames are opaque hashes. |
-| Parse | Article 6 / Section / Статья covenants (limits, min/max, springing `$` triggers, dual AND/OR default tests). KYC ownership + affiliated names. Auditor reclass / exclusions / FX pairs. Interim text: exclusions only, no reclass. |
+| Parse | Article 6 / Section / Статья covenants (limits, min/max, springing `$` triggers, dual AND/OR default tests, cash-sweep OR). KYC ownership + affiliated names. Auditor reclass / exclusions / FX pairs. Interim text: exclusions only, no reclass. |
 | Ledger join | Scenario from letter-led `TXN-<id>-…`. Fiscal year / Q4 from ledger dates (loan covenant-period text if present). Categories from **description** word families (RU / EN / KZ-ish), then auditor reclass. |
-| Evaluate | Metric from covenant wording + adjusted ledger. Unparseable limit, missing springing trigger, unknown metric, or a formula that needs a balance sheet → cell left **INCOMPLETE** (template nulls). |
-| Evidence | Leave-one-out: `evidence_txn_id` only if dropping one `TXN-*` row flips `status`. Otherwise `null`. |
+| Evaluate | Metric from covenant wording + adjusted ledger. Dual AND: default only if every leg fails (e.g. leverage **and** ICR). Dual OR / cash-sweep: breach if any leg fails. Quarter wording uses that quarter; Q4 / «четвёрт*» uses Q4 only. |
+| Evidence | Leave-one-out on both `COMPLIANT` and `BREACH`: `evidence_txn_id` only if dropping one `TXN-*` row flips `status`. Otherwise `null`. |
 
 ---
 
@@ -69,15 +85,16 @@ master_ledger*.csv  →  describe-based categories + USD + related flags
 **Does**
 
 - Type each PDF and pick the **current** facility (year + obsolete stamps).
-- Parse numbered covenant clauses into a metric + numeric limit.
+- Parse numbered covenant clauses into a metric + numeric limit, including dual AND/OR and quarter vs full-year windows.
 - Classify ledger lines; apply auditor and treasury adjustments.
-- Convert EUR→USD only from rates the documents (or a tight ledger cluster) support; otherwise 1:1.
+- Score group-level capex from the borrower’s consolidated PPE roll-forward when the clause is a group limit (not the borrower ledger).
+- Convert EUR→USD only from **this** borrower’s documents or a tight same-account ledger cluster; otherwise 1:1.
 - Fill every template cell it can; warn on stderr if extracts are empty, FX is 1:1, or cells stay incomplete.
 
 **Does not**
 
 - Call an LLM, embed documents, or retrieve “similar” passages.
-- Invent a market FX (e.g. 1.15) when the auditor is silent.
+- Invent a market FX (e.g. 1.15) or copy another account’s rate when this borrower’s auditor is silent.
 - Trust `TXN-…-CAP-…` / `OPX` tokens as the category (adversarial noise; e.g. `TXN-KC-CAP-29` → scenario `KC` only).
 - Treat every counterparty with “Holdings” / “Group” in the name as related.
 - Compute current ratio or Net Debt/EBITDA from a balance sheet it does not have.
@@ -90,10 +107,10 @@ master_ledger*.csv  →  describe-based categories + USD + related flags
 ```bash
 python3 -m pip install -r requirements.txt
 
-# Public pack (in repo)
+# Public pack (in repo). Write elsewhere so you do not clobber the tracked jury file.
 PYTHONPATH=. python3 run_agent.py \
   --dataset data/agentic-bank-public \
-  --out submission.json \
+  --out /tmp/public.json \
   --team sapogeth \
   --email izhaisenbaev@gmail.com \
   --score
@@ -104,7 +121,7 @@ PYTHONPATH=. python3 scripts/smoke_qa.py
 | Flag | Default | Notes |
 |---|---|---|
 | `--dataset` | `data/agentic-bank-public` | Folder with `documents/`, `master_ledger*.csv` (else `*ledger*.csv`), `submission_template.json` |
-| `--out` | `submission.json` | Jury file |
+| `--out` | `submission.json` | Jury file. Public checks should use another path. |
 | `--team` / `--email` | placeholders | Submission identity |
 | `--model` | `pdf-inspector+deterministic-rules` | Written into JSON as-is |
 | `--score` | off | Needs `ground_truth.json` (public only) |
@@ -132,7 +149,7 @@ Expect `documents/*.pdf`, a ledger CSV, and `submission_template.json`. There is
 - No OpenAI / Anthropic / other LLM key.
 - Pinned `pdf-inspector==0.2.6` in `requirements.txt`.
 - Extracts cached under `<dataset>/_cache_extract/` (gitignored; regenerated).
-- `submission.json` is whatever the last `--dataset` run wrote (public smoke overwrites the same path). After a private run it is the jury file, not the public 36-cell set.
+- Tracked `submission.json` is whatever the last `--dataset` run wrote. After a private run it is the jury file, not the public 36-cell set. A public run onto the same path replaces it.
 
 ---
 
@@ -141,12 +158,13 @@ Expect `documents/*.pdf`, a ledger CSV, and `submission_template.json`. There is
 - **Not an LLM agent.** Novel covenant wording, unseen languages, or metrics that need a balance sheet stay incomplete or map only if the text matches existing parsers (including a generic two-category ratio when both sides are clear).
 - **OCR is optional.** pdf-inspector does not OCR. Private scans without tesseract are invisible.
 - **Category heuristics.** Description → RU covenant labels via word families. Unknown phrasing can land in `Прочее` and move a ratio. **Txn-id infix is not a category.**
-- **FX.** Order: auditor-stated EUR/USD pairs or explicit rate in docs → else ≥2 same-day / same-counterparty EUR↔USD pairs agreeing within 1% in a plausible band → else **1:1** and a loud warning. A true undocumented 1.15 is still 1:1.
+- **FX.** Order, **per account**: auditor-stated EUR/USD pairs or explicit rate in this borrower’s docs → else ≥2 same-day / same-counterparty EUR↔USD pairs on **this** ledger account agreeing within 1% in a plausible band → else **1:1** and a loud warning. A true undocumented 1.15 is still 1:1. Another borrower’s documented rate is not reused.
 - **Obsolete vs current loan.** Stamps: `НЕДЕЙСТВУЮЩАЯ`, `НЕ ДЕЙСТВУЕТ`, `OBSOLETE`, `SUPERSEDED`, `NOT OPERATIVE`, `PRIOR-YEAR`. Among non-obsolete loans, the newer facility year wins.
 - **Related parties.** Names come from KYC ownership / “classified as affiliated” lines. If that list is empty, a narrow Capital / Holding Group / Management Co fallback may run; plain `*Holdings` still needs borrower-token overlap and vendor-style names are skipped. This can still misfire on a private name.
-- **Evidence LOO** only on `BREACH`, preferring auditor-reclass and related rows. If no single removal flips status → `null` (correct for most ratios).
+- **Evidence LOO** runs for both `COMPLIANT` and `BREACH`, preferring auditor-reclass and related rows. If no single removal flips status → `null` (correct for most ratios). CASE: when the GT key is `null`, the emitted id is ignored and 0.20 tracks `actual`.
 - **Ratio materiality.** If `round(actual, 2)` still equals `round(limit, 2)`, COMPLIANT is allowed only when excess ≤ 5% of limit (reporting/rounding band used on the public set). Not widened.
-- **Group capex** needs a consolidated PPE roll-forward that mentions the borrower.
+- **Group capex** needs a consolidated PPE roll-forward that phrase-matches the borrower (not a sibling with shared sector tokens).
+- **Debt basket vs interest.** Interest-bearing principal / financing drawdowns are not interest expense. EBITDAR-style cover is `(EBITDA + rent) / (interest + rent)` only when the clause says so. Post-personnel margin is `(revenue − payroll − tax) / revenue` when wording requires those deductions.
 - Submission schema is unchanged (no extra audit keys).
 
 ---
