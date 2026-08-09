@@ -74,7 +74,7 @@
     "B3": {
       "6.1": {
         "status": "COMPLIANT",
-        "actual": 203570.27,
+        "actual": 0.0,
         "evidence_txn_id": null
       },
       "6.2": {
@@ -254,8 +254,8 @@
       },
       "6.3": {
         "status": "BREACH",
-        "actual": 9563092.85,
-        "evidence_txn_id": null
+        "actual": 5172791.01,
+        "evidence_txn_id": "TXN-H3-0040"
       }
     },
     "H4": {
@@ -288,8 +288,8 @@
       },
       "6.3": {
         "status": "BREACH",
-        "actual": 628360.07,
-        "evidence_txn_id": "TXN-H5-0057"
+        "actual": 391785.8,
+        "evidence_txn_id": "TXN-H5-0024"
       }
     },
     "J1": {
@@ -406,8 +406,8 @@
         "evidence_txn_id": null
       },
       "6.3": {
-        "status": "BREACH",
-        "actual": 172657752.86,
+        "status": "COMPLIANT",
+        "actual": 18475130.37,
         "evidence_txn_id": null
       }
     },
@@ -423,9 +423,9 @@
         "evidence_txn_id": null
       },
       "6.3": {
-        "status": "COMPLIANT",
-        "actual": 641882.35,
-        "evidence_txn_id": null
+        "status": "BREACH",
+        "actual": 939046.93,
+        "evidence_txn_id": "TXN-X1-0055"
       },
       "6.4": {
         "status": "COMPLIANT",
@@ -446,7 +446,7 @@
       },
       "6.3": {
         "status": "BREACH",
-        "actual": 9479744.76,
+        "actual": 2915612.3,
         "evidence_txn_id": null
       },
       "6.4": {

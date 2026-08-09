@@ -14,10 +14,15 @@ sys.path.insert(0, str(ROOT))
 from agent.categories import CAPEX, MARKETING, OPEX, classify_row
 from agent.documents import (
     CovenantSpec,
+    Document,
     TXN_ID_RE,
+    _classify_kind,
     _infer_direction,
+    infer_related_from_counterparties,
     is_obsolete_document,
+    party_match,
     parse_covenants,
+    parse_kyc_related,
     parse_numeric_token,
     scenario_from_txn_id,
 )
@@ -330,6 +335,74 @@ def main() -> int:
     one = infer_fx_from_ledger(fx_rows[:2], "ACC-X")
     if one is not None:
         failures.append(f"single pair must not infer FX: {one}")
+
+    # Narrative KYC affiliate + do not treat vendor "* Management" as related
+    kyc_aff = (
+        "## Досье «Знай своего клиента» (KYC)\n"
+        "**Запись 1.** Контрагент «Taraz Digital Ventures LLP» классифицирован как "
+        "АФФИЛИРОВАННОЕ ЛИЦО Заёмщика. Платежи данному контрагенту признаются "
+        "Ограниченными платежами для целей ковенантов.\n"
+    )
+    _thr, aff_parties = parse_kyc_related(kyc_aff)
+    if "Taraz Digital Ventures LLP" not in aff_parties:
+        failures.append(f"narrative affiliate missed: {aff_parties}")
+    kept = infer_related_from_counterparties(
+        "Taraz Mobile Networks JSC",
+        ["TowerCo Site Management", "Taraz Digital Holdings LLP", "Nordic Radio Systems"],
+        ["Taraz Digital Ventures LLP"],
+    )
+    if kept != ["Taraz Digital Ventures LLP"]:
+        failures.append(f"infer must keep explicit KYC list: {kept}")
+    inferred_holdco = infer_related_from_counterparties(
+        "Taraz Mobile Networks JSC",
+        [
+            "TowerCo Site Management",
+            "Juniper Stationery Holdings Service Centre",
+            "Taraz Digital Holdings LLP",
+        ],
+        [],
+    )
+    if any("TowerCo" in x or "Stationery" in x for x in inferred_holdco):
+        failures.append(f"vendor inferred as related: {inferred_holdco}")
+    if not any("Digital Holdings" in x for x in inferred_holdco):
+        failures.append(f"borrower-overlap holdco should infer: {inferred_holdco}")
+    inferred_cap = infer_related_from_counterparties(
+        "Almaty Cold Chain JSC",
+        ["Zhetysu Capital Partners LLP", "Bridgeport Printing Holdings (Semey base)"],
+        [],
+    )
+    if not any("Zhetysu Capital" in x for x in inferred_cap):
+        failures.append(f"Capital vehicle without token overlap should infer: {inferred_cap}")
+    if any("Printing Holdings" in x for x in inferred_cap):
+        failures.append(f"Holdings vendor without overlap must not infer: {inferred_cap}")
+    if party_match("Taraz Digital Holdings LLP", ["Taraz Digital Ventures LLP"]):
+        failures.append("Ventures must not fuzzy-match sibling Holdings")
+    if not party_match("Taraz Digital Ventures L.L.P.", ["Taraz Digital Ventures LLP"]):
+        failures.append("L.L.P. vs LLP related-party match failed")
+    if not party_match("Aktau Holdings LLP", ["Aktau Holdings LLP"]):
+        failures.append("exact related-party match failed")
+    fs_cite = Document(
+        path=Path("fs.pdf"),
+        markdown=(
+            "Примечания к финансовой отчётности Semey Confectionery JSC\n"
+            "Audit opinion follows.\n" + ("para\n" * 40)
+            + "операции со связанными сторонами, определяемыми в соответствии с досье "
+            "«Знай своего клиента» (KYC). Счёт ACC-9999.\n"
+        ),
+        pdf_type="text",
+    )
+    if _classify_kind(fs_cite) == "kyc":
+        failures.append("FS citing KYC dossier must not classify as kyc")
+    tele_kyc = Document(
+        path=Path("kyc.pdf"),
+        markdown=(
+            "# Halyk Bank JSC\n## Досье «Знай своего клиента» (KYC)\n"
+            "|Счёт|TELE-4471|\n"
+        ),
+        pdf_type="text",
+    )
+    if _classify_kind(tele_kyc) != "kyc":
+        failures.append("TELE- KYC dossier header should classify as kyc")
 
     # Pipeline vs ledger share one CP prefix length
     if RECLASS_CP_PREFIX_LEN != 15:

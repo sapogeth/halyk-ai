@@ -41,7 +41,19 @@ OWNERSHIP_RE = re.compile(
     r"\|([^|]+)\|([0-9]+(?:\.[0-9]+)?)%\s*\|",
 )
 THRESHOLD_RE = re.compile(
-    r"([0-9]+(?:\.[0-9]+)?)%\s+и более",
+    r"([0-9]+(?:\.[0-9]+)?)%\s+(?:и более|or more|and above)",
+    re.I,
+)
+# Narrative KYC rows (no ownership table): «X» classified as affiliated / related.
+AFFILIATE_RU_RE = re.compile(
+    r"Контрагент\s+[«\"“]([^»\"”]+)[»\"”]\s+классифицирован\w*\s+как\s+"
+    r"(?:АФФИЛИРОВАНН\w+(?:\s+ЛИЦО)?|связанн\w+\s+сторон\w+)",
+    re.I,
+)
+AFFILIATE_EN_RE = re.compile(
+    r"Counterparty\s+[«\"“]([^»\"”]+)[»\"”]\s+(?:is\s+)?classified\s+as\s+(?:an?\s+)?"
+    r"(?:AFFILIATED(?:\s+PERSON)?|related\s+party)",
+    re.I,
 )
 
 # Interim / non-final auditor language (RU + EN)
@@ -141,9 +153,12 @@ def _classify_kind(doc: Document) -> str:
         or re.search(r"(?:article|section)\s+v\b.{0,80}financial covenants", low)
     ):
         return "loan"
-    if "Досье «Знай своего клиента»" in t or "Досье «Знай своего клиента» (KYC)" in t:
+    # Title/header only — FS notes often cite the KYC dossier later and must not win.
+    if re.search(r"Досье\s+[«\"]Знай своего клиента", head):
         return "kyc"
-    if ("Знай своего клиента" in t or "know your customer" in low) and "ACC-" in t:
+    if re.search(r"(?:know your customer|kyc dossier)", head, re.I) and re.search(
+        r"(?:ACC|TELE)-\d", head
+    ):
         return "kyc"
 
     # Interim self-description first (before AUP keyword match — drafts cite the AUP title)
@@ -1098,12 +1113,22 @@ def parse_kyc_related(kyc_text: str) -> tuple[float, list[str]]:
     m = THRESHOLD_RE.search(kyc_text)
     if m:
         thr = float(m.group(1))
-    parties = []
-    for org, pct in OWNERSHIP_RE.findall(kyc_text):
-        name = org.strip().strip('"')
-        if float(pct) >= thr:
+    parties: list[str] = []
+    seen: set[str] = set()
+
+    def _add(name: str) -> None:
+        name = name.strip().strip('"').strip("«»").strip()
+        key = normalize_party(name)
+        if key and key not in seen:
+            seen.add(key)
             parties.append(name)
-    # Explicit unrestricted subsidiaries listed in KYC
+
+    for org, pct in OWNERSHIP_RE.findall(kyc_text):
+        if float(pct) >= thr:
+            _add(org)
+    for rx in (AFFILIATE_RU_RE, AFFILIATE_EN_RE):
+        for name in rx.findall(kyc_text):
+            _add(name)
     return thr, parties
 
 
@@ -1124,7 +1149,16 @@ def parse_unrestricted_subs(kyc_text: str) -> list[str]:
 
 
 CAPITAL_HOLDING_RE = re.compile(
-    r"\b([\w\"«»\-]+(?:\s+[\w\"«»\-]+){0,4}\s+(?:Capital|Holding(?:\s+Group)?|Holdings|Management(?:\s+Company)?))\b",
+    r"\b([\w\"«»\-]+(?:\s+[\w\"«»\-]+){0,4}\s+"
+    r"(?:Capital(?:\s+(?:Partners|Advisers|Advisors))?|Holding(?:\s+Group)?|"
+    r"Holdings|Management\s+Company))\b",
+    re.I,
+)
+_VENDOR_STYLE_RE = re.compile(
+    r"\b(supply|uniforms?|landscaping|advisory services supply|waste|site|"
+    r"janitorial|stationery|payroll|printing|property(?:\s+management)?|"
+    r"insurance|water|decommissioning|microwave|fibre|fiber|radio|"
+    r"fieldops|network services)\b",
     re.I,
 )
 
@@ -1134,20 +1168,21 @@ def infer_related_from_counterparties(
     counterparties: list[str],
     existing: list[str],
 ) -> list[str]:
-    """When KYC ownership table is missing, infer holdco / management vehicles.
+    """When KYC names are missing, infer holdco vehicles — not operating vendors.
 
     Structural heuristic (not public-set name lists):
-    - Prefer entities whose legal style is Capital / Holding Group / Management Co
-    - Require token overlap with the borrower OR an explicit holdco/management style
-    - Skip obvious vendor/supply names (* Supply, * Uniforms, * Services Supply)
+    - Legal style Capital / Holdings / Holding Group / Management Company
+    - Capital / Management Co may infer without borrower tokens (public P2)
+    - Plain *Holdings still needs borrower token overlap
+    - Skip vendor/site/waste/property-management style names
+    - Bare "* Management" (TowerCo Site Management) is not a holdco
     """
     if existing:
         return existing
     tokens = _company_tokens(company)
     inferred: list[str] = []
     for cp in counterparties:
-        # Skip clear operating vendors
-        if re.search(r"\b(supply|uniforms?|landscaping|advisory services supply)\b", cp, re.I):
+        if _VENDOR_STYLE_RE.search(cp):
             continue
         m = CAPITAL_HOLDING_RE.search(cp)
         if not m:
@@ -1155,14 +1190,17 @@ def infer_related_from_counterparties(
         name = m.group(1).strip()
         low = name.lower()
         is_holdco = bool(
-            re.search(r"\b(capital|holding group|management(?:\s+company)?)\b", low)
+            re.search(
+                r"\b(capital(?:\s+(?:partners|advisers|advisors))?|holding group|management\s+company)\b",
+                low,
+            )
         )
-        # Plain "* Holdings" alone is weaker — need borrower token overlap
         is_holdings_only = bool(re.search(r"\bholdings\b", low)) and not is_holdco
         overlap = bool(tokens & set(re.findall(r"[a-zа-яё]{4,}", low)))
-        if is_holdco or (is_holdings_only and overlap) or (overlap and is_holdco):
-            if is_holdco or overlap:
-                inferred.append(name)
+        # Capital / Management Co may lack borrower tokens (public P2 Zhetysu Capital).
+        # Plain *Holdings still needs overlap so vendor "X Holdings Supply" stays out.
+        if is_holdco or (is_holdings_only and overlap):
+            inferred.append(name)
     out = []
     seen = set()
     for n in inferred:
@@ -1195,21 +1233,50 @@ def normalize_party(name: str) -> str:
 
 
 def party_match(counterparty: str, related: list[str]) -> bool:
+    """Match ledger CP to a KYC-named related party.
+
+    Subset / whole-name only — do not treat 'Taraz Digital Ventures' as
+    'Taraz Digital Holdings' via shared geo+sector tokens.
+    """
     cp = normalize_party(counterparty)
+    if not cp:
+        return False
+    stop = {"group", "company", "co", "the"}
     for r in related:
         rn = normalize_party(r)
         if not rn:
             continue
-        if rn in cp or cp in rn:
+        if rn == cp:
             return True
-        # token overlap
-        rt, ct = set(rn.split()), set(cp.split())
-        if len(rt & ct) >= max(1, min(2, len(rt))):
-            # require distinctive token (not just group/holding)
-            distinctive = rt & ct - {"group", "holding", "holdings", "capital", "partners", "company", "co"}
-            if distinctive:
-                return True
+        # Whole-name containment on token boundaries (L.L.P. vs extra branch suffix).
+        if f" {rn} " in f" {cp} " or f" {cp} " in f" {rn} ":
+            return True
+        rt, ct = set(rn.split()) - stop, set(cp.split()) - stop
+        if rt and (rt <= ct or ct <= rt):
+            return True
     return False
+
+
+def _kyc_quality(md: str) -> int:
+    """Prefer a real KYC dossier over a longer FS that merely cites KYC."""
+    if not md:
+        return -1
+    score = 0
+    head = md[:2000]
+    if re.search(r"Досье\s+[«\"]Знай своего клиента", head):
+        score += 100
+    if re.search(r"know your customer", head, re.I):
+        score += 80
+    if OWNERSHIP_RE.search(md):
+        score += 40
+    if AFFILIATE_RU_RE.search(md) or AFFILIATE_EN_RE.search(md):
+        score += 40
+    if (
+        "Примечания к финансовой отчётности" in head
+        or "основа подготовки" in md[:2500].lower()
+    ):
+        score -= 80
+    return score
 
 
 def assemble_borrowers(
@@ -1232,7 +1299,10 @@ def assemble_borrowers(
                 if year >= prev_year and len(doc.markdown) >= len(pack.loan_text) * 0.9:
                     pack.loan_text = doc.markdown
             elif doc.kind == "kyc":
-                if len(doc.markdown) > len(pack.kyc_text):
+                if _kyc_quality(doc.markdown) > _kyc_quality(pack.kyc_text) or (
+                    _kyc_quality(doc.markdown) == _kyc_quality(pack.kyc_text)
+                    and len(doc.markdown) > len(pack.kyc_text)
+                ):
                     pack.kyc_text = doc.markdown
             elif doc.kind == "auditor_final":
                 if len(doc.markdown) > len(pack.auditor_final):
