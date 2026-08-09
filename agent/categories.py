@@ -24,6 +24,9 @@ _RULES: list[tuple[str, list[str]]] = [
         CAPEX,
         [
             r"purchase of .+ equipment",
+            r"\bequipment purchase\b",
+            r"\bradio access network\b",
+            r"\b\d+g\b.{0,40}equipment",
             r"\bcapex\b",
             r"\bppe\b",
             r"property.?plant.?equipment",
@@ -206,6 +209,8 @@ _RULES: list[tuple[str, list[str]]] = [
         OPEX,
         [
             r"\boperating (and maintenance )?expenses?\b",
+            r"\boperations and maintenance\b",
+            r"\bnetwork operations\b",
             r"\boperating costs?\b",
             r"\bmaintenance expenses?\b",
             r"\bservicing (contract|costs?)\b",

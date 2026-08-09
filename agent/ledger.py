@@ -287,6 +287,20 @@ def parse_auditor_adjustments(text: str) -> AuditorAdjustments:
         if (eur, usd) not in adj.fx_pairs:
             adj.fx_pairs.append((eur, usd))
 
+    # 1 EUR = $1.14 / 1 EUR = 1.14 USD (auditor covenant FX table)
+    for m in re.finditer(
+        r"1\s*EUR\s*=\s*\$?\s*([\d]+(?:[.,]\d+)?)\s*(?:USD)?",
+        text,
+        re.I,
+    ):
+        raw = m.group(1).replace(",", ".")
+        try:
+            rate = float(raw)
+        except ValueError:
+            continue
+        if _EURUSD_MIN <= rate <= _EURUSD_MAX:
+            adj.fx_rates.append(("", rate))
+
     # EUR/USD = 1.16 · USD per EUR 1.16 · курс 1.16 · exchange rate
     for m in re.finditer(
         r"(?:EUR\s*/\s*USD|EURUSD|USD\s+per\s+EUR|EUR\s+per\s+USD|"

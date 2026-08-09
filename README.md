@@ -27,7 +27,16 @@ PYTHONPATH=. python3 run_agent.py \
   --score
 
 PYTHONPATH=. python3 scripts/smoke_qa.py
+
+# Private pack (local path; not in git):
+PYTHONPATH=. python3 run_agent.py \
+  --dataset data/agentic-bank-hidden \
+  --out submission.json \
+  --team sapogeth \
+  --email izhaisenbaev@gmail.com
 ```
+
+Optional OCR for scanned PDFs: install `tesseract` (`brew install tesseract tesseract-lang`). Public 36/36 does not require it.
 
 | Flag | Default | Notes |
 |------|---------|--------|

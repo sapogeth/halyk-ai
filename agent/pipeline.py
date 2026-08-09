@@ -189,6 +189,7 @@ def run_agent(
                 spec,
                 txns,
                 group_capex_usd=pack.group_capex_usd,
+                group_leverage=pack.group_leverage,
                 unrestricted_subs=pack.unrestricted_subs,
                 auditor_reclass_ids=set(adj.reclass.keys()),
                 period=period,

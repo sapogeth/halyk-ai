@@ -21,3 +21,8 @@ data/doc_index.json
 
 # Local score reports (submission.json is the tracked deliverable)
 score_report.json
+private_run.stderr.txt
+
+# Private hackathon pack (do not publish borrower PDFs / ledger)
+data/agentic-bank-hidden/
+data/agentic-bank-hidden

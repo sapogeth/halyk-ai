@@ -16,6 +16,7 @@ from agent.documents import (
     CovenantSpec,
     TXN_ID_RE,
     _infer_direction,
+    is_obsolete_document,
     parse_covenants,
     parse_numeric_token,
     scenario_from_txn_id,
@@ -70,6 +71,16 @@ def main() -> int:
         )
     if classify_row("PPE additions — new line", -100.0) != CAPEX:
         failures.append(f"ppe family miss: {classify_row('PPE additions — new line', -100.0)}")
+    if classify_row("5G radio access network equipment purchase", -100.0) != CAPEX:
+        failures.append("RAN equipment purchase should be CAPEX (not OTHER)")
+    if classify_row("Network operations and maintenance — full year", -100.0) != OPEX:
+        failures.append("network O&M should be OPEX")
+    if is_obsolete_document(
+        "SUPERSEDED — PRIOR-YEAR AGREEMENT (2024). NOT OPERATIVE.\n# CREDIT AGREEMENT\n"
+    ) is False:
+        failures.append("EN superseded stamp should be obsolete")
+    if is_obsolete_document("CREDIT AGREEMENT Dated as of 1 January 2025\nArticle V"):
+        failures.append("current EN credit agreement should not be obsolete")
     opex = covenant_opex(
         [
             Txn("TXN-P1-0001", "2025-01-01", "A", "C", "m", -100, "USD", -100, MARKETING),
@@ -82,10 +93,14 @@ def main() -> int:
     # Generalized txn / scenario IDs
     if scenario_from_txn_id("TXN-T2-0001") != "T2":
         failures.append("T2 scenario parse failed")
+    if scenario_from_txn_id("TXN-KC-CAP-29") != "KC":
+        failures.append("KC category-style txn parse failed")
     if scenario_from_txn_id("TXN-9001-0036") is not None:
         failures.append("numeric-prefix noise should not be a scenario")
     if not TXN_ID_RE.fullmatch("TXN-B4-0026"):
         failures.append("TXN_ID_RE miss on B4")
+    if not TXN_ID_RE.fullmatch("TXN-KC-FIN-19"):
+        failures.append("TXN_ID_RE miss on KC-FIN")
 
     # Springing trigger parsed from text (not hard-coded)
     spring_text = (
@@ -103,6 +118,43 @@ def main() -> int:
     specs = parse_covenants(loan)
     if not specs.get("6.1") or specs["6.1"].springing_trigger != 4_000_000.0:
         failures.append(f"springing trigger parse failed: {specs.get('6.1')}")
+
+    en_loan = (
+        "## Article V — Financial Covenants\n"
+        "**Section 5.1 Springing Limitation on Transfers to Unrestricted Subsidiaries.** "
+        "when its Net Leverage Ratio exceeds 2.50x, transfers exceed $500,000.00.\n"
+        "**Section 5.2 Maximum Net Debt Leverage.** Net Debt less scheduled principal "
+        "repayments over EBITDA shall not exceed 3.00x.\n"
+        "**Section 5.3 Maximum Quarterly Revenue Concentration.** Revenue in any single "
+        "fiscal quarter shall not exceed 0.30x of Revenue for the period as a whole.\n"
+        "## Article VI — Negative Undertakings\n"
+    )
+    en_specs = parse_covenants(en_loan)
+    if en_specs.get("5.1") is None or en_specs["5.1"].metric != "springing_unrestricted_transfer_max":
+        failures.append(f"EN 5.1 parse failed: {en_specs.get('5.1')}")
+    elif en_specs["5.1"].limit != 500_000.0 or en_specs["5.1"].springing_trigger != 2.5:
+        failures.append(f"EN 5.1 limit/trigger: {en_specs['5.1']}")
+    if not en_specs.get("5.2") or en_specs["5.2"].metric != "net_debt_ebitda":
+        failures.append(f"EN 5.2 parse failed: {en_specs.get('5.2')}")
+    if not en_specs.get("5.3") or en_specs["5.3"].metric != "max_quarter_revenue_share":
+        failures.append(f"EN 5.3 parse failed: {en_specs.get('5.3')}")
+
+    priv_loan = (
+        "## Статья 6. Финансовые ковенанты\n"
+        "Пункт 6.2 Minimum Retained Financing Proceeds. Совокупные поступления по "
+        "финансированию, уменьшенные на уплаченные проценты и уплаченные налоги, "
+        "должны составлять не менее $10,000,000.00.\n"
+        "Пункт 6.3 Capital Expenditure Limitation (Percentage of Revenue). "
+        "Капитальные вложения не превышали 80 процентов совокупной выручки.\n"
+        "## Статья 7\n"
+    )
+    priv_specs = parse_covenants(priv_loan)
+    if not priv_specs.get("6.2") or priv_specs["6.2"].metric != "retained_financing":
+        failures.append(f"retained financing parse: {priv_specs.get('6.2')}")
+    if not priv_specs.get("6.3") or priv_specs["6.3"].metric != "cat_over_cat":
+        failures.append(f"capex % revenue parse: {priv_specs.get('6.3')}")
+    elif abs((priv_specs["6.3"].limit or 0) - 0.80) > 1e-9:
+        failures.append(f"capex % revenue limit: {priv_specs['6.3'].limit}")
 
     # Interim markers → no reclass
     interim = (
@@ -262,6 +314,9 @@ def main() -> int:
     fx_adj = parse_auditor_adjustments(fx_txt)
     if not fx_adj.fx_rates or abs(fx_adj.fx_rates[0][1] - 1.08) > 1e-9:
         failures.append(f"EUR/USD text rate missed: {fx_adj.fx_rates}")
+    fx_eq = parse_auditor_adjustments("1 EUR = $1.14. Указанные курсы применяются на протяжении всего ковенантного периода.")
+    if not fx_eq.fx_rates or abs(fx_eq.fx_rates[0][1] - 1.14) > 1e-9:
+        failures.append(f"1 EUR = $1.14 rate missed: {fx_eq.fx_rates}")
     fx_rows = [
         {"account_id": "ACC-X", "date": "2025-03-01", "counterparty": "Rho GmbH", "amount": "-1000.00", "currency": "EUR"},
         {"account_id": "ACC-X", "date": "2025-03-01", "counterparty": "Rho GmbH", "amount": "-1080.00", "currency": "USD"},

@@ -56,6 +56,9 @@ RATIO_METRICS = {
     "revenue_over_payroll_util",
     "cat_over_cat",
     "net_debt_ebitda",
+    "leverage_fin_ebitda",
+    "max_quarter_revenue_share",
+    "springing_capex_over_revenue",
 }
 
 
@@ -125,11 +128,67 @@ def _adjusted_ebitda(ts: list[Txn]) -> float:
     return base - consult
 
 
+def _fin_inflows(ts: list[Txn]) -> float:
+    return sum(
+        t.amount_usd
+        for t in ts
+        if not t.excluded and t.category == FINANCING and t.amount_usd > 0
+    )
+
+
+def _fin_principal_repaid(ts: list[Txn]) -> float:
+    return sum(
+        abs(t.amount_usd)
+        for t in ts
+        if not t.excluded and t.category == FINANCING and t.amount_usd < 0
+    )
+
+
+def _revenue_pos(ts: list[Txn]) -> float:
+    return sum(
+        t.amount_usd
+        for t in ts
+        if not t.excluded and t.category == REVENUE and t.amount_usd > 0
+    )
+
+
+def _quarter_key(d: str) -> str:
+    try:
+        month = int(d[5:7])
+    except (TypeError, ValueError):
+        return "Q?"
+    return f"{d[:4]}-Q{(month - 1) // 3 + 1}"
+
+
+def _revenue_by_quarter(ts: list[Txn]) -> dict[str, float]:
+    by: dict[str, float] = {}
+    for t in ts:
+        if t.excluded or t.category != REVENUE or t.amount_usd <= 0:
+            continue
+        q = _quarter_key(t.date)
+        by[q] = by.get(q, 0.0) + t.amount_usd
+    return by
+
+
+def _unrestricted_transfer_usd(ts: list[Txn], unrestricted_subs: list[str]) -> float:
+    total = 0.0
+    for t in ts:
+        if t.excluded or t.amount_usd >= 0:
+            continue
+        d = t.description.lower()
+        if is_unrestricted_sub(t.counterparty, unrestricted_subs):
+            total += abs(t.amount_usd)
+        elif t.category == CAPEX and "transfer" in d and "subsidiary" in d:
+            total += abs(t.amount_usd)
+    return total
+
+
 def evaluate_covenant(
     spec: CovenantSpec,
     txns: list[Txn],
     *,
     group_capex_usd: float | None = None,
+    group_leverage: float | None = None,
     unrestricted_subs: list[str] | None = None,
     auditor_reclass_ids: set[str] | None = None,
     period: FiscalPeriod | None = None,
@@ -156,7 +215,7 @@ def evaluate_covenant(
             incomplete=True,
         )
 
-    if metric in {"current_ratio", "net_debt_ebitda"}:
+    if metric == "current_ratio":
         warnings.warn(
             f"{metric} requires balance-sheet inputs not available from the ledger — "
             f"leaving INCOMPLETE (not inventing COMPLIANT 0.0)",
@@ -338,6 +397,166 @@ def evaluate_covenant(
         actual, status = compute(txns)
         return pack(actual, status, maybe_evidence(compute, status))
 
+    if metric == "leverage_fin_ebitda":
+        def compute(ts):
+            e = ebitda(ts)
+            actual = (_fin_inflows(ts) / e) if e else 0.0
+            return actual, st(actual, "max")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "net_debt_ebitda":
+        def compute(ts):
+            e = ebitda(ts)
+            net = _fin_inflows(ts) - _fin_principal_repaid(ts)
+            actual = (net / e) if e else 0.0
+            return actual, st(actual, "max")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "retained_financing":
+        def compute(ts):
+            actual = (
+                _fin_inflows(ts)
+                - sum_cat(ts, INTEREST, True)
+                - sum_net_expense(ts, TAX)
+            )
+            return actual, st(actual, "min")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "liquidity_contribution":
+        def compute(ts):
+            actual = ebitda(ts) + _fin_inflows(ts)
+            return actual, st(actual, "min")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "max_quarter_revenue_share":
+        def compute(ts):
+            by_q = _revenue_by_quarter(ts)
+            total = sum(by_q.values())
+            actual = (max(by_q.values()) / total) if total else 0.0
+            return actual, st(actual, "max")
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "springing_rent_cap":
+        trigger = spec.springing_trigger
+        if trigger is None:
+            return pack(0.0, "COMPLIANT", None, detail="missing_trigger", incomplete=True)
+        payroll = sum_net_expense(txns, PAYROLL)
+        rev = _revenue_pos(txns)
+        sprung = bool(rev) and (payroll / rev) > trigger + 1e-12
+        actual = covenant_rent(txns)
+        if not sprung:
+            return pack(actual, "COMPLIANT", None, detail="not_sprung")
+        return pack(actual, st(actual, "max"), None)
+
+    if metric == "insurance_min_if_capex":
+        trigger = spec.springing_trigger
+        if trigger is None:
+            return pack(0.0, "COMPLIANT", None, detail="missing_trigger", incomplete=True)
+        capex = sum_cat(txns, CAPEX, True)
+        actual = sum_cat(txns, INSURANCE, True)
+        if capex <= trigger + 1e-9:
+            return pack(actual, "COMPLIANT", None, detail="not_sprung")
+        return pack(actual, st(actual, "min"), None)
+
+    if metric == "rent_cap_insurance_proviso":
+        rent = covenant_rent(txns)
+        ins = sum_cat(txns, INSURANCE, True)
+        floor = spec.springing_trigger
+        if rent <= (limit or 0) + 1e-9 or (floor is not None and ins + 1e-9 >= floor):
+            return pack(rent, "COMPLIANT", None)
+        return pack(rent, "BREACH", None)
+
+    if metric == "financing_occupancy_max":
+        if group_capex_usd is None or limit is None:
+            warnings.warn(
+                "financing_occupancy_max needs group capex × percent — INCOMPLETE",
+                stacklevel=2,
+            )
+            return pack(0.0, "COMPLIANT", None, detail="missing_group_capex", incomplete=True)
+        eff = group_capex_usd * limit
+
+        def compute(ts):
+            actual = sum_cat(ts, INTEREST, True) + covenant_rent(ts)
+            status = "COMPLIANT" if actual <= eff + 1e-9 else "BREACH"
+            return actual, status
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "springing_capex_max":
+        trigger = spec.springing_trigger
+        if trigger is None:
+            return pack(0.0, "COMPLIANT", None, detail="missing_trigger", incomplete=True)
+        low_txt = spec.text.lower()
+        use_group = "группы" in low_txt and "нагруз" in low_txt
+        if use_group:
+            if group_leverage is None:
+                return pack(
+                    0.0, "COMPLIANT", None, detail="missing_group_leverage", incomplete=True
+                )
+            lev = group_leverage
+        else:
+            e = ebitda(txns)
+            lev = (_fin_inflows(txns) / e) if e else 0.0
+        actual = sum_cat(txns, CAPEX, True)
+        if lev <= trigger + 1e-12:
+            return pack(actual, "COMPLIANT", None, detail="not_sprung")
+        return pack(actual, st(actual, "max"), None)
+
+    if metric == "springing_capex_over_revenue":
+        trigger = spec.springing_trigger
+        if trigger is None:
+            return pack(0.0, "COMPLIANT", None, detail="missing_trigger", incomplete=True)
+        by_q = _revenue_by_quarter(txns)
+        min_q = min(by_q.values()) if by_q else 0.0
+        rev = _revenue_pos(txns)
+        capex = sum_cat(txns, CAPEX, True)
+        actual = (capex / rev) if rev else 0.0
+        if min_q + 1e-9 >= trigger:
+            return pack(actual, "COMPLIANT", None, detail="not_sprung")
+        return pack(actual, st(actual, "max"), None)
+
+    if metric == "springing_rp_max":
+        trigger = spec.springing_trigger
+        if trigger is None:
+            return pack(0.0, "COMPLIANT", None, detail="missing_trigger", incomplete=True)
+        low_txt = spec.text.lower()
+        use_group = "группы" in low_txt and "нагруз" in low_txt
+        if use_group:
+            if group_leverage is None:
+                return pack(
+                    0.0, "COMPLIANT", None, detail="missing_group_leverage", incomplete=True
+                )
+            lev = group_leverage
+        else:
+            e = ebitda(txns)
+            lev = (_fin_inflows(txns) / e) if e else 0.0
+        rp, _ = sum_related_payments(txns)
+        if lev <= trigger + 1e-12:
+            return pack(rp, "COMPLIANT", None, detail="not_sprung")
+        return pack(rp, st(rp, "max"), None)
+
+    if metric == "springing_unrestricted_transfer_max":
+        trigger = spec.springing_trigger
+        if trigger is None:
+            return pack(0.0, "COMPLIANT", None, detail="missing_trigger", incomplete=True)
+        e = ebitda(txns)
+        lev = (_fin_inflows(txns) / e) if e else 0.0
+        actual = _unrestricted_transfer_usd(txns, unrestricted_subs)
+        if lev <= trigger + 1e-12:
+            return pack(actual, "COMPLIANT", None, detail="not_sprung")
+        return pack(actual, st(actual, "max"), None)
+
     if metric == "springing_leverage":
         fin = sum(
             t.amount_usd
@@ -517,6 +736,7 @@ def evaluate_covenant(
             spec2,
             txns,
             group_capex_usd=group_capex_usd,
+            group_leverage=group_leverage,
             unrestricted_subs=unrestricted_subs,
             auditor_reclass_ids=auditor_reclass_ids,
             period=period,
@@ -529,6 +749,7 @@ def evaluate_covenant(
             spec2,
             txns,
             group_capex_usd=group_capex_usd,
+            group_leverage=group_leverage,
             unrestricted_subs=unrestricted_subs,
             auditor_reclass_ids=auditor_reclass_ids,
             period=period,

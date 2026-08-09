@@ -29,11 +29,14 @@ from agent.ocr import load_or_run_ocr, needs_ocr
 
 EBITDA_TOKEN = "__ebitda__"
 
-# Scenario-prefixed txn ids: TXN-P1-0039, TXN-T2-0001, TXN-B4-0026, …
+# Scenario-prefixed txn ids:
+#   TXN-P1-0039 / TXN-T2-0001  (public)
+#   TXN-KC-CAP-29              (private: scenario + category + seq)
 # Middle token must start with a letter so noise rows like TXN-9001-0036 are ignored.
-TXN_RE = re.compile(r"TXN-([A-Za-z][A-Za-z0-9]*)-(\d+)")
-TXN_ID_RE = re.compile(r"TXN-[A-Za-z][A-Za-z0-9]*-\d+")
-ACC_RE = re.compile(r"ACC-\d{4}")
+TXN_RE = re.compile(r"^TXN-([A-Za-z][A-Za-z0-9]*)-")
+TXN_ID_RE = re.compile(r"TXN-[A-Za-z][A-Za-z0-9]*(?:-[A-Z]{2,6})?-\d+")
+# Public ACC-7801; private also TELE-4471 (same 3–6 digit account).
+ACC_RE = re.compile(r"(?:ACC|TELE)-\d{3,6}")
 OWNERSHIP_RE = re.compile(
     r"\|([^|]+)\|([0-9]+(?:\.[0-9]+)?)%\s*\|",
 )
@@ -112,11 +115,31 @@ def is_interim_auditor_text(text: str) -> bool:
     return False
 
 
+def is_obsolete_document(md: str) -> bool:
+    """Current vs superseded facility: RU stamp + EN prior-year banners."""
+    head = (md or "")[:1200]
+    up = head.upper()
+    return (
+        "НЕДЕЙСТВУЮЩАЯ" in head
+        or "НЕ ДЕЙСТВУЕТ" in head
+        or "OBSOLETE" in up
+        or "SUPERSEDED" in up
+        or "NOT OPERATIVE" in up
+        or "PRIOR-YEAR" in up
+        or "PRIOR YEAR AGREEMENT" in up
+    )
+
+
 def _classify_kind(doc: Document) -> str:
     t = doc.markdown
     head = t[:1200]
     low = t.lower()
-    if "ДОГОВОР БАНКОВСКОГО ЗАЙМА" in t or "loan agreement" in low[:400]:
+    if (
+        "ДОГОВОР БАНКОВСКОГО ЗАЙМА" in t
+        or "loan agreement" in low[:2500]
+        or "credit agreement" in low[:1200]
+        or re.search(r"(?:article|section)\s+v\b.{0,80}financial covenants", low)
+    ):
         return "loan"
     if "Досье «Знай своего клиента»" in t or "Досье «Знай своего клиента» (KYC)" in t:
         return "kyc"
@@ -186,7 +209,23 @@ class BorrowerPack:
     auditor_interim: str = ""
     group_text: str = ""
     group_capex_usd: Optional[float] = None
+    group_leverage: Optional[float] = None
     docs: list[Document] = field(default_factory=list)
+
+
+def _loan_year(md: str) -> int:
+    """Newest explicit facility / covenant year in a loan extract."""
+    years: list[int] = []
+    for pat in (
+        r"от 1 января (\d{4})",
+        r"заключ[её]н[ао]?\s+1 января (\d{4})",
+        r"(?:dated|as of)\s+(?:1\s+)?January\s+(\d{4})",
+        r"1 January (\d{4})",
+        r"period from (\d{4})-01-01",
+        r"период(?:а|ом)? с (\d{4})-01-01",
+    ):
+        years.extend(int(y) for y in re.findall(pat, md, re.I))
+    return max(years) if years else 0
 
 
 def _extract_one(pdf: Path) -> tuple[str, str, list]:
@@ -297,7 +336,7 @@ def extract_pdfs(docs_dir: Path, cache_dir: Path) -> tuple[list[Document], int]:
             markdown=md,
             pdf_type=pdf_type,
             accounts=sorted(set(ACC_RE.findall(md))),
-            obsolete="НЕДЕЙСТВУЮЩАЯ" in md[:800] or "OBSOLETE" in md[:800].upper(),
+            obsolete=is_obsolete_document(md),
         )
         doc.kind = _classify_kind(doc)
         docs.append(doc)
@@ -326,8 +365,8 @@ def extract_pdfs(docs_dir: Path, cache_dir: Path) -> tuple[list[Document], int]:
 
 
 def scenario_from_txn_id(txn_id: str) -> Optional[str]:
-    """Extract scenario_id from TXN-<scenario>-<digits> (letter-led scenario only)."""
-    m = TXN_RE.fullmatch((txn_id or "").strip())
+    """Extract letter-led scenario_id from TXN-<scenario>-… (not TXN-9001-…)."""
+    m = TXN_RE.match((txn_id or "").strip())
     return m.group(1) if m else None
 
 
@@ -526,33 +565,53 @@ def _try_generic_metric(
     return "unknown", None, direction, None, None
 
 
-def parse_covenants(loan_text: str) -> dict[str, CovenantSpec]:
-    # Prefer structural headings: Article/Section 6 / Статья 6 / Financial Covenants
-    section = re.search(
-        r"(?:##\s*)?(?:Статья|Article|Section|Раздел)\s*(?:6|VI|6\.0)?[^\n]{0,80}?"
-        r"(?:Финансовые ковенанты|Financial Covenants|Covenants)\s*(.+?)"
-        r"(?:\n##\s*(?:Статья|Article|Section|Раздел)\s*(?:7|VII)|\n##\s*Статья 7)",
+def _clean_loan_text(loan_text: str) -> str:
+    body = loan_text.replace("\xa0", " ")
+    body = re.sub(r"</?u>", "", body)
+    return re.sub(r"\*+", "", body)
+
+
+def _covenant_article_body(loan_text: str, articles: tuple[str, ...], stop: tuple[str, ...]) -> str:
+    art = "|".join(re.escape(a) for a in articles)
+    nxt = "|".join(re.escape(s) for s in stop)
+    m = re.search(
+        rf"(?:##\s*)?(?:Статья|Article|Section|Раздел)\s*(?:{art})\b[^\n]{{0,80}}?"
+        rf"(?:Финансовые ковенанты|Financial Covenants)?\s*(.+?)"
+        rf"(?:\n##\s*(?:Статья|Article|Section|Раздел)\s*(?:{nxt})\b|\n##\s*Статья 7)",
         loan_text,
         re.S | re.I,
     )
-    if not section:
-        section = re.search(
-            r"## Статья 6[^\n]*\s*(.+?)\n## Статья 7",
-            loan_text,
-            re.S | re.I,
-        )
-    body = section.group(1) if section else loan_text
-    body = body.replace("\xa0", " ")
-    body = re.sub(r"</?u>", "", body)
-    body = re.sub(r"\*+", "", body)
-    specs: dict[str, CovenantSpec] = {}
-    for clause in ("6.1", "6.2", "6.3"):
+    return m.group(1) if m else ""
+
+
+def _split_clauses(body: str, article: int, nums: tuple[int, ...] = (1, 2, 3, 4)) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for n in nums:
+        clause = f"{article}.{n}"
         pat = re.compile(
-            rf"(?:Пункт|Clause|Section|п\.)\s*{re.escape(clause)}\s*(.+?)(?=(?:Пункт|Clause|Section|п\.)\s*6\.|$)",
+            rf"(?:Пункт|Clause|Section)\s+{re.escape(clause)}(?!\d)\s*(.+?)"
+            rf"(?=(?:Пункт|Clause|Section)\s+{article}\.|$)",
             re.S | re.I,
         )
         m = pat.search(body)
-        text = m.group(1).strip() if m else ""
+        out[clause] = m.group(1).strip() if m else ""
+    return out
+
+
+def parse_covenants(loan_text: str) -> dict[str, CovenantSpec]:
+    # Prefer Article/Section 6 / Статья 6 body so 6.3 is not truncated by
+    # later "Пункт 25.1" / TOC "Article V | Financial Covenants".
+    cleaned = _clean_loan_text(loan_text)
+    body6 = _covenant_article_body(cleaned, ("6", "VI", "6.0"), ("7", "VII"))
+    if not body6:
+        m = re.search(r"## Статья 6[^\n]*\s*(.+?)\n## Статья 7", cleaned, re.S | re.I)
+        body6 = m.group(1) if m else cleaned
+    body5 = _covenant_article_body(cleaned, ("5", "V"), ("6", "VI", "7", "VII"))
+
+    specs: dict[str, CovenantSpec] = {}
+    for clause, text in _split_clauses(body6, 6).items():
+        specs[clause] = _infer_covenant(clause, text)
+    for clause, text in _split_clauses(body5 or cleaned, 5).items():
         specs[clause] = _infer_covenant(clause, text)
     return specs
 
@@ -576,12 +635,107 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
         val = parse_numeric_token(raw)
         if val is not None and 0 < val <= 100:
             percents.append(val / 100.0)
+    for raw in re.findall(r"([\d][\d\s,.]*)\s*процент", text, re.I):
+        val = parse_numeric_token(raw)
+        if val is not None and 0 < val <= 100:
+            percents.append(val / 100.0)
     direction = _infer_direction(low)
     num_cat: Optional[str] = None
     den_cat: Optional[str] = None
 
     metric = "unknown"
-    if "capital intensity" in low or "капиталоёмкост" in low:
+    if (
+        "retained financing" in low
+        or (
+            "финансирован" in low
+            and "уплаченные проценты" in low
+            and "налог" in low
+            and ("поступлен" in low or "proceeds" in low)
+        )
+    ):
+        metric = "retained_financing"
+    elif (
+        "springing property rental" in low
+        or (
+            "арендн" in low
+            and "применяется только" in low
+            and ("оплату труда" in low or "payroll" in low or "% of revenue" in low)
+        )
+    ):
+        metric = "springing_rent_cap"
+    elif (
+        "insurance cover linked" in low
+        or (
+            "страховые премии" in low
+            and "капитальн" in low
+            and ("если" in low or "if " in low)
+            and ("не менее" in low or "at least" in low)
+        )
+    ):
+        metric = "insurance_min_if_capex"
+    elif "liquidity contribution" in low or "вклад в ликвидность" in low:
+        metric = "liquidity_contribution"
+    elif (
+        "insurance proviso" in low
+        or (
+            "арендн" in low
+            and "страховые премии" in low
+            and ("не влечёт" in low or "само по себе" in low)
+        )
+    ):
+        metric = "rent_cap_insurance_proviso"
+    elif (
+        "financing and occupancy" in low
+        or "финансирование и содержание" in low
+        or (
+            "процентных расходов" in low
+            and "арендных платежей" in low
+            and "разрешённой величины" in low
+        )
+    ):
+        metric = "financing_occupancy_max"
+    elif (
+        "quarterly revenue concentration" in low
+        or ("any single fiscal quarter" in low and "revenue" in low)
+        or (
+            "выручк" in low
+            and "квартал" in low
+            and ("concentration" in low or "0.30" in text or (ratios and "целом" in low))
+        )
+    ):
+        metric = "max_quarter_revenue_share"
+    elif (
+        ("percentage of revenue" in low or "процентов совокупной выручки" in low
+         or "процентов выручки" in low)
+        and ("капитальн" in low or "capital expenditure" in low or "вложения" in low)
+    ):
+        metric = "cat_over_cat"
+        num_cat, den_cat = CAPEX, REVENUE
+    elif (
+        "условный лимит капиталоёмкост" in low
+        or ("капитальных затрат к выручке" in low and "квартал" in low)
+    ):
+        metric = "springing_capex_over_revenue"
+    elif (
+        "условный лимит капитальных затрат" in low
+        or ("условный лимит капитальных" in low)
+        or ("если" in low and "капитальн" in low and "долговой нагрузки" in low)
+    ):
+        metric = "springing_capex_max"
+    elif "условный лимит распределен" in low or (
+        "нагрузка группы" in low and ("аффилирован" in low or "ограниченные платежи" in low)
+    ):
+        metric = "springing_rp_max"
+    elif (
+        "springing limitation on transfers" in low
+        or (
+            "unrestricted subsidiar" in low
+            and ("transfer" in low or "sell" in low or "dispose" in low)
+            and dollars
+        )
+    ):
+        metric = "springing_unrestricted_transfer_max"
+    elif "capital intensity" in low or "капиталоёмкост" in low:
         metric = "capital_intensity"
     elif (
         "dscr" in low
@@ -605,10 +759,22 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
     elif "current ratio" in low or "текущей ликвидности" in low:
         metric = "current_ratio"
     elif (
-        ("net debt" in low or "чистый долг" in low or "чистого долга" in low)
+        ("net debt" in low or "чистый долг" in low or "чистого долга" in low
+         or "scheduled principal" in low)
         and ("ebitda" in low or "ебитда" in low)
     ):
         metric = "net_debt_ebitda"
+    elif (
+        (
+            "чистой долговой" in low
+            or "долговой нагрузки" in low
+            or "net leverage" in low
+            or "leverage ratio" in low
+        )
+        and ("ebitda" in low or "ебитда" in low)
+        and "springing" not in low
+    ):
+        metric = "leverage_fin_ebitda"
     elif ("cover of applications" in low or "applications by sources" in low) or (
         "поступлений по финансированию" in low and "операционных и капитальных" in low
     ):
@@ -688,6 +854,9 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
         "revenue_over_payroll_util",
         "cat_over_cat",
         "net_debt_ebitda",
+        "leverage_fin_ebitda",
+        "max_quarter_revenue_share",
+        "springing_capex_over_revenue",
     }
     limit = None
     springing_trigger = None
@@ -723,16 +892,79 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
                 f"will leave cell INCOMPLETE (not silent COMPLIANT)",
                 stacklevel=2,
             )
+    elif metric == "springing_rent_cap":
+        if percents:
+            springing_trigger = percents[0]
+        if dollars:
+            limit = dollars[0]
+    elif metric == "insurance_min_if_capex":
+        if len(dollars) >= 2:
+            springing_trigger = dollars[0]
+            limit = dollars[1]
+        elif dollars:
+            limit = dollars[0]
+        direction = "min"
+    elif metric == "rent_cap_insurance_proviso":
+        if dollars:
+            limit = dollars[0]
+        if len(dollars) >= 2:
+            springing_trigger = dollars[1]
+    elif metric == "springing_capex_max":
+        if dollars:
+            limit = dollars[0]
+        if ratios:
+            springing_trigger = ratios[0]
+    elif metric == "springing_capex_over_revenue":
+        if ratios:
+            limit = ratios[0]
+        if dollars:
+            springing_trigger = dollars[0]
+    elif metric == "springing_rp_max":
+        if dollars:
+            limit = dollars[0]
+        if ratios:
+            springing_trigger = ratios[0]
+    elif metric == "springing_unrestricted_transfer_max":
+        if dollars:
+            limit = dollars[0]
+        if ratios:
+            springing_trigger = ratios[0]
+    elif metric == "financing_occupancy_max" and percents:
+        limit = percents[0]
 
-    needs_trigger = _has_springing_proviso(low) and springing_trigger is None
-    if needs_trigger and metric not in {"springing_leverage", "unknown"}:
+    trigger_metrics = {
+        "springing_leverage",
+        "springing_rent_cap",
+        "insurance_min_if_capex",
+        "springing_capex_max",
+        "springing_capex_over_revenue",
+        "springing_rp_max",
+        "springing_unrestricted_transfer_max",
+    }
+    needs_trigger = metric in trigger_metrics and springing_trigger is None
+    if (
+        not needs_trigger
+        and _has_springing_proviso(low)
+        and springing_trigger is None
+        and metric
+        not in trigger_metrics
+        | {
+            "rent_cap_insurance_proviso",
+            "leverage_fin_ebitda",
+            "net_debt_ebitda",
+            "ebitda_margin",
+            "related_party_max",
+            "unknown",
+        }
+    ):
+        needs_trigger = True
         warnings.warn(
             f"Clause {clause} has proviso/springing language but no $ trigger — "
             f"cell will be INCOMPLETE (not a guessed COMPLIANT)",
             stacklevel=2,
         )
 
-    if metric != "unknown" and limit is None and metric not in {"current_ratio", "net_debt_ebitda"}:
+    if metric != "unknown" and limit is None and metric not in {"current_ratio"}:
         warnings.warn(
             f"Unparseable numeric limit for clause {clause} metric={metric} — "
             f"cell will be left INCOMPLETE (not a fabricated BREACH)",
@@ -793,7 +1025,55 @@ def parse_group_capex(text: str) -> Optional[float]:
         end = float(m_end.group(1).replace(",", ""))
         dep = float(m_dep.group(1).replace(",", ""))
         return end - start + dep
+
+    # Private-pack consolidated FS: mashed PPE row + P&L depreciation
+    ppe = re.search(
+        r"Property,\s*plant\s*and\s*equipment.{0,500}?\|\$([\d,]+)[^\n]*\|\$([\d,]+)",
+        text,
+        re.I,
+    )
+    dep_m = re.search(
+        r"Depreciation and amortisation\|?\(?\$([\d,]+(?:\.\d+)?)\)?",
+        text,
+        re.I,
+    )
+    if ppe and dep_m:
+        end = float(ppe.group(1).replace(",", ""))
+        start = float(ppe.group(2).replace(",", ""))
+        dep = float(dep_m.group(1).replace(",", ""))
+        return end - start + dep
     return None
+
+
+def _first_dollar_after(label: str, text: str) -> Optional[float]:
+    m = re.search(rf"{label}.{{0,240}}?\$([\d,]+(?:\.\d+)?)", text, re.I)
+    if not m:
+        return None
+    return float(m.group(1).replace(",", ""))
+
+
+def parse_group_leverage(text: str) -> Optional[float]:
+    """Group interest-bearing debt / (EBIT + D&A) from consolidated annual report."""
+    if not text:
+        return None
+    lt = _first_dollar_after(r"Long-term borrowings", text)
+    st = _first_dollar_after(r"Short-term borrowings", text)
+    lease_nc = _first_dollar_after(r"Lease liabilities \(non-current\)", text)
+    lease_c = _first_dollar_after(r"Lease liabilities \(current\)", text)
+    ebit = _first_dollar_after(r"Operating profit \(EBIT\)", text)
+    da_m = re.search(
+        r"Depreciation and amortisation\|?\(?\$([\d,]+(?:\.\d+)?)\)?",
+        text,
+        re.I,
+    )
+    if lt is None or st is None or ebit is None or not da_m:
+        return None
+    da = float(da_m.group(1).replace(",", ""))
+    ebitda_g = ebit + da
+    if ebitda_g <= 0:
+        return None
+    debt = lt + st + (lease_nc or 0.0) + (lease_c or 0.0)
+    return debt / ebitda_g
 
 
 def _company_tokens(name: str) -> set[str]:
@@ -947,12 +1227,8 @@ def assemble_borrowers(
             pack = packs[sid]
             pack.docs.append(doc)
             if doc.kind == "loan" and not doc.obsolete:
-                year_m = re.search(r"от 1 января (\d{4})", doc.markdown)
-                year = int(year_m.group(1)) if year_m else 0
-                prev_year = 0
-                if pack.loan_text:
-                    pm = re.search(r"от 1 января (\d{4})", pack.loan_text)
-                    prev_year = int(pm.group(1)) if pm else 0
+                year = _loan_year(doc.markdown)
+                prev_year = _loan_year(pack.loan_text) if pack.loan_text else 0
                 if year >= prev_year and len(doc.markdown) >= len(pack.loan_text) * 0.9:
                     pack.loan_text = doc.markdown
             elif doc.kind == "kyc":
@@ -972,6 +1248,8 @@ def assemble_borrowers(
         if pack.loan_text:
             pack.covenants = parse_covenants(pack.loan_text)
             cm = re.search(r"между\s+\*\*([^*]+)\*\*", pack.loan_text)
+            if not cm:
+                cm = re.search(r"between\s+\*\*([^*]+)\*\*", pack.loan_text, re.I)
             if cm:
                 pack.company = cm.group(1).strip()
         if pack.kyc_text:
@@ -1003,9 +1281,12 @@ def assemble_borrowers(
             if not doc_mentions_company(doc.markdown, pack.company):
                 continue
             gc = parse_group_capex(doc.markdown)
+            gl = parse_group_leverage(doc.markdown)
             if gc is not None:
                 pack.group_capex_usd = gc
                 pack.group_text = doc.markdown
             elif len(doc.markdown) > len(pack.group_text):
                 pack.group_text = doc.markdown
+            if gl is not None:
+                pack.group_leverage = gl
     return packs
