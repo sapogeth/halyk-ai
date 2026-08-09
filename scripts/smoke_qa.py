@@ -11,7 +11,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from agent.categories import CAPEX, MARKETING, OPEX, classify_row
+from agent.categories import (
+    CAPEX,
+    FINANCING,
+    INTEREST,
+    MARKETING,
+    OPEX,
+    PAYROLL,
+    REVENUE,
+    TAX,
+    classify_row,
+)
 from agent.documents import (
     CovenantSpec,
     Document,
@@ -456,6 +466,114 @@ def main() -> int:
     cv = parse_covenants(cover_loan)
     if not cv.get("6.1") or cv["6.1"].metric != "fixed_cost_cover":
         failures.append(f"fixed cost cover parse: {cv.get('6.1')}")
+
+    dual_and_loan = (
+        "## Статья 6. Финансовые ковенанты\n"
+        "Пункт 6.1 Двойной поддерживающий тест. Случай неисполнения обязательств "
+        "наступает если и только если одновременно выполняются оба следующих условия: "
+        "(a) отношение Общего долга к EBITDA превышает 3.25x; и (b) отношение EBITDA "
+        "к Процентным расходам составляет менее 2.00x. Заёмщик раскрывает отношение "
+        "Общего долга к EBITDA в качестве проверяемого показателя.\n"
+        "Пункт 6.2 Условие досрочного погашения за счёт денежного потока. "
+        "(a) отношение Общего долга к EBITDA превышает 3.00x; либо (b) "
+        "Коэффициент покрытия обслуживания долга составляет менее 1.30x.\n"
+        "## Статья 7\n"
+    )
+    dual_specs = parse_covenants(dual_and_loan)
+    d61 = dual_specs.get("6.1")
+    if (
+        not d61
+        or d61.metric != "dual_threshold"
+        or d61.dual_join != "and"
+        or len(d61.dual_legs) != 2
+        or d61.dual_legs[0].metric != "leverage_fin_ebitda"
+        or d61.dual_legs[0].limit != 3.25
+        or d61.dual_legs[1].metric != "interest_cover"
+        or d61.dual_legs[1].limit != 2.0
+        or d61.disclose_idx != 0
+    ):
+        failures.append(f"dual AND parse: {d61}")
+    if not dual_specs.get("6.2") or dual_specs["6.2"].metric != "prepay_sweep_dual":
+        failures.append(f"cash-sweep OR must stay prepay_sweep_dual: {dual_specs.get('6.2')}")
+
+    cap_dual_loan = (
+        "## Статья 6. Финансовые ковенанты\n"
+        "Пункт 6.1 Двойное условие дефолта. одновременно (а) допускает превышение "
+        "Коэффициентом долговой нагрузки (отношение совокупного долга к EBITDA) величины "
+        "3.50x и (б) допускает превышение совокупными Капитальными затратами величины "
+        "$2,000,000.00. Ни одно из условий по отдельности не является нарушением; оба "
+        "порога должны быть превышены. отчётным показателем по настоящему ковенанту "
+        "являются совокупные Капитальные затраты Заёмщика за период.\n"
+        "Пункт 6.2 test\n## Статья 7\n"
+    )
+    cap_dual = parse_covenants(cap_dual_loan).get("6.1")
+    if (
+        not cap_dual
+        or cap_dual.metric != "dual_threshold"
+        or cap_dual.dual_join != "and"
+        or cap_dual.disclose_idx != 1
+        or cap_dual.dual_legs[1].metric != "cat_max"
+        or cap_dual.dual_legs[1].num_cat != CAPEX
+        or cap_dual.dual_legs[1].limit != 2_000_000.0
+    ):
+        failures.append(f"dual AND capex-disclose parse: {cap_dual}")
+
+    margin_loan = (
+        "## Статья 6. Финансовые ковенанты\n"
+        "Пункт 6.1 Minimum Post-Personnel Operating Margin. операционная маржа после "
+        "расходов на персонал не менее 0.67x. означает величину, на которую выручка "
+        "превышает сумму расходов на оплату труда и налогов, выраженную в виде доли "
+        "от выручки.\n"
+        "Пункт 6.2 test\n## Статья 7\n"
+    )
+    margin_spec = parse_covenants(margin_loan).get("6.1")
+    if (
+        not margin_spec
+        or margin_spec.metric != "rev_residual_margin"
+        or margin_spec.limit != 0.67
+        or margin_spec.direction != "min"
+        or PAYROLL not in margin_spec.sub_cats
+        or TAX not in margin_spec.sub_cats
+    ):
+        failures.append(f"post-personnel margin parse: {margin_spec}")
+
+    dual_txns = [
+        Txn("TXN-Z1-0001", "2025-01-01", "A", "Bank", "draw", 1_000_000, "USD", 1_000_000, FINANCING),
+        Txn("TXN-Z1-0002", "2025-06-01", "A", "Cust", "sales", 3_000_000, "USD", 3_000_000, REVENUE),
+        Txn("TXN-Z1-0003", "2025-06-01", "A", "Op", "opex", -1_000_000, "USD", -1_000_000, OPEX),
+        Txn("TXN-Z1-0004", "2025-06-01", "A", "Bank", "interest", -200_000, "USD", -200_000, INTEREST),
+    ]
+    # EBITDA 2.0m, leverage 0.50 < 3.25, ICR 10.0 > 2.00 → AND COMPLIANT, actual=leverage
+    if d61 and d61.metric == "dual_threshold":
+        dual_ans = evaluate_covenant(d61, dual_txns)
+        if dual_ans.status != "COMPLIANT" or dual_ans.incomplete:
+            failures.append(f"dual AND should be COMPLIANT when only one leg false: {dual_ans}")
+        elif abs((dual_ans.actual or 0) - 0.50) > 0.02:
+            failures.append(f"dual AND actual should be leverage ~0.50, got {dual_ans.actual}")
+
+    # AND both true → BREACH (high draw + high interest)
+    both_txns = [
+        Txn("TXN-Z1-0001", "2025-01-01", "A", "Bank", "draw", 8_000_000, "USD", 8_000_000, FINANCING),
+        Txn("TXN-Z1-0002", "2025-06-01", "A", "Cust", "sales", 3_000_000, "USD", 3_000_000, REVENUE),
+        Txn("TXN-Z1-0003", "2025-06-01", "A", "Op", "opex", -1_000_000, "USD", -1_000_000, OPEX),
+        Txn("TXN-Z1-0004", "2025-06-01", "A", "Bank", "interest", -1_500_000, "USD", -1_500_000, INTEREST),
+    ]
+    # EBITDA 2.0m, leverage 4.0 > 3.25, ICR 1.33 < 2.00
+    if d61 and d61.metric == "dual_threshold":
+        both_ans = evaluate_covenant(d61, both_txns)
+        if both_ans.status != "BREACH":
+            failures.append(f"dual AND should BREACH when both legs true: {both_ans}")
+
+    margin_txns = [
+        Txn("TXN-Z1-0002", "2025-06-01", "A", "Cust", "sales", 1_000, "USD", 1_000, REVENUE),
+        Txn("TXN-Z1-0005", "2025-06-01", "A", "HR", "payroll", -200, "USD", -200, PAYROLL),
+        Txn("TXN-Z1-0006", "2025-06-01", "A", "Tax", "cit", -50, "USD", -50, TAX),
+    ]
+    if margin_spec and margin_spec.metric == "rev_residual_margin":
+        m_ans = evaluate_covenant(margin_spec, margin_txns)
+        if m_ans.status != "COMPLIANT" or abs((m_ans.actual or 0) - 0.75) > 0.02:
+            failures.append(f"post-personnel margin eval: {m_ans}")
+
     if party_match("Taraz Digital Holdings LLP", ["Taraz Digital Ventures LLP"]):
         failures.append("Ventures must not fuzzy-match sibling Holdings")
     if not party_match("Taraz Digital Ventures L.L.P.", ["Taraz Digital Ventures LLP"]):

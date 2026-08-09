@@ -197,6 +197,17 @@ class Document:
 
 
 @dataclass
+class DualLeg:
+    """One numeric test inside a dual AND/OR default / sweep covenant."""
+
+    metric: str
+    limit: Optional[float] = None
+    direction: str = "max"
+    num_cat: Optional[str] = None
+    den_cat: Optional[str] = None
+
+
+@dataclass
 class CovenantSpec:
     clause: str
     text: str
@@ -207,6 +218,10 @@ class CovenantSpec:
     num_cat: Optional[str] = None  # for generic cat_over_cat / cat_max / cat_min
     den_cat: Optional[str] = None
     needs_trigger: bool = False  # proviso/springing language without a parsed $ trigger
+    dual_join: Optional[str] = None  # and | or
+    dual_legs: list = field(default_factory=list)
+    disclose_idx: int = 0  # which dual leg's actual the clause says to report
+    sub_cats: tuple = ()  # categories deducted in residual-margin tests
 
 
 @dataclass
@@ -613,6 +628,208 @@ def _split_clauses(body: str, article: int, nums: tuple[int, ...] = (1, 2, 3, 4)
     return out
 
 
+def _clause_numbers(text: str) -> tuple[list[float], list[float], list[float]]:
+    ratios: list[float] = []
+    for raw in re.findall(r"([\d][\d\s,.]*)\s*x\b", text, re.I):
+        val = parse_numeric_token(raw)
+        if val is not None:
+            ratios.append(val)
+    dollars: list[float] = []
+    for raw in re.findall(r"\$\s*([\d][\d\s,]*(?:\.\d+)?)", text):
+        val = parse_numeric_token(raw)
+        if val is not None:
+            dollars.append(val)
+    percents: list[float] = []
+    for raw in re.findall(r"([\d][\d\s,.]*)\s*%", text):
+        val = parse_numeric_token(raw)
+        if val is not None and 0 < val <= 100:
+            percents.append(val / 100.0)
+    for raw in re.findall(r"([\d][\d\s,.]*)\s*процент", text, re.I):
+        val = parse_numeric_token(raw)
+        if val is not None and 0 < val <= 100:
+            percents.append(val / 100.0)
+    return ratios, dollars, percents
+
+
+_DUAL_AND_MARKERS = (
+    "одновременно",
+    "оба следующих",
+    "оба порога",
+    "если и только если",
+    "ни одно из условий по отдельности",
+    "двойной поддерживающ",
+    "двойное условие",
+    "if and only if",
+    "both of the following",
+    "both thresholds",
+    "neither condition alone",
+)
+_DUAL_OR_MARKERS = (
+    "либо",
+    "любого из следующих",
+    "любого одного",
+    "any of the following",
+    "either of the following",
+    "достаточно для",
+)
+
+
+def _dual_join_from_text(low: str) -> Optional[str]:
+    and_hit = any(k in low for k in _DUAL_AND_MARKERS)
+    or_hit = any(k in low for k in _DUAL_OR_MARKERS)
+    if and_hit and not or_hit:
+        return "and"
+    if or_hit and not and_hit:
+        return "or"
+    if and_hit and or_hit:
+        if any(k in low for k in ("одновременно", "оба", "if and only if", "both threshold", "both of the")):
+            return "and"
+        return "or"
+    return None
+
+
+def _split_lettered_legs(text: str) -> list[str]:
+    parts = re.split(r"\(([aаbб])\)\s*", text, flags=re.I)
+    legs: list[str] = []
+    i = 1
+    while i + 1 < len(parts):
+        letter = parts[i].lower()
+        body = parts[i + 1].strip()
+        if letter in "aаbб" and body:
+            body = re.split(
+                r"(?:Во избежание|For the avoidance|Ни одно из|отчётным показателем|"
+                r"раскрывает|disclose|Наступления любого)",
+                body,
+                maxsplit=1,
+                flags=re.I,
+            )[0].strip()
+            legs.append(body)
+        i += 2
+    return legs[:2]
+
+
+def _leg_direction(low: str) -> str:
+    if re.search(r"(?:составляет\s+)?менее\b|ниже\b|less than|below\b|at least|не менее|не ниже", low):
+        return "min"
+    if re.search(r"превыш|exceed|greater than|above|не превыша", low):
+        return "max"
+    return _infer_direction(low)
+
+
+def _infer_leg_from_fragment(frag: str) -> Optional[DualLeg]:
+    if not frag or len(frag) < 8:
+        return None
+    low = frag.lower()
+    ratios, dollars, percents = _clause_numbers(frag)
+    direction = _leg_direction(low)
+    num_cat = den_cat = None
+    metric: Optional[str] = None
+    limit: Optional[float] = None
+
+    if (
+        re.search(r"(?:общего|совокупн\w*|total)\s+долг", low)
+        or "долговой нагрузк" in low
+        or "net leverage" in low
+        or ("leverage" in low and ("ebitda" in low or "ебитда" in low))
+    ) and ("ebitda" in low or "ебитда" in low):
+        metric = "leverage_fin_ebitda"
+        limit = ratios[0] if ratios else None
+        direction = "max"
+    elif (
+        re.search(r"ebitda.{0,40}процентн", low)
+        or "interest cover" in low
+        or "покрытия процентов" in low
+        or re.search(r"\bicr\b", low)
+    ):
+        metric = "interest_cover"
+        limit = ratios[0] if ratios else None
+        direction = "min"
+    elif "dscr" in low or "обслуживания долга" in low or "debt service coverage" in low:
+        metric = "dscr"
+        limit = ratios[0] if ratios else None
+        direction = "min"
+    elif ("капитальн" in low or "capex" in low) and dollars:
+        metric = "cat_max"
+        num_cat = CAPEX
+        limit = dollars[0]
+        direction = "max"
+    else:
+        g_metric, g_limit, g_dir, num_cat, den_cat = _try_generic_metric(
+            frag, low, ratios=ratios, dollars=dollars, percents=percents, direction=direction
+        )
+        if g_metric == "unknown":
+            return None
+        metric = g_metric
+        limit = g_limit
+        direction = g_dir
+
+    if metric is None or limit is None:
+        return None
+    return DualLeg(metric=metric, limit=limit, direction=direction, num_cat=num_cat, den_cat=den_cat)
+
+
+def _disclose_leg_index(low: str, legs: list[DualLeg]) -> int:
+    snippet = None
+    m = re.search(r"раскрывает\s+(.+?)\s+в качестве проверяемого", low)
+    if m:
+        snippet = m.group(1)
+    else:
+        m = re.search(
+            r"отчётным показателем.{0,120}?(?:являются|является|is)\s+(.+?)(?:\.|$)",
+            low,
+        )
+        if m:
+            snippet = m.group(1)
+    if not snippet:
+        return 0
+    probe = _infer_leg_from_fragment(snippet)
+    if probe:
+        for i, leg in enumerate(legs):
+            if leg.metric == probe.metric and (not probe.num_cat or probe.num_cat == leg.num_cat):
+                return i
+    s = snippet.lower()
+    if "капитальн" in s or "capex" in s:
+        for i, leg in enumerate(legs):
+            if leg.num_cat == CAPEX or leg.metric in {"cat_max", "capex_max"}:
+                return i
+    if "долг" in s or "leverage" in s or "нагрузк" in s:
+        for i, leg in enumerate(legs):
+            if leg.metric in {"leverage_fin_ebitda", "net_debt_ebitda"}:
+                return i
+    if "процент" in s or "icr" in s or "interest cover" in s:
+        for i, leg in enumerate(legs):
+            if leg.metric == "interest_cover":
+                return i
+    if "dscr" in s or "обслуживания долга" in s:
+        for i, leg in enumerate(legs):
+            if leg.metric == "dscr":
+                return i
+    return 0
+
+
+def _try_parse_dual_threshold(text: str, low: str) -> Optional[tuple[str, list[DualLeg], int]]:
+    """AND/OR two-leg default test. Cash-sweep OR stays on prepay_sweep_dual."""
+    if (
+        "досрочного погашения" in low
+        or "excess cash flow" in low
+        or "свободного денежного потока" in low
+    ):
+        return None
+    join = _dual_join_from_text(low)
+    if join is None:
+        return None
+    frags = _split_lettered_legs(text)
+    if len(frags) < 2:
+        return None
+    legs: list[DualLeg] = []
+    for frag in frags:
+        leg = _infer_leg_from_fragment(frag)
+        if leg is None:
+            return None
+        legs.append(leg)
+    return join, legs, _disclose_leg_index(low, legs)
+
+
 def parse_covenants(loan_text: str) -> dict[str, CovenantSpec]:
     # Prefer Article/Section 6 / Статья 6 body so 6.3 is not truncated by
     # later "Пункт 25.1" / TOC "Article V | Financial Covenants".
@@ -659,6 +876,8 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
     den_cat: Optional[str] = None
 
     metric = "unknown"
+    dual_parsed = None
+    sub_cats: tuple = ()
     if (
         "retained financing" in low
         or (
@@ -765,6 +984,8 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
         or "свободного денежного потока" in low
     ):
         metric = "prepay_sweep_dual"
+    elif (dual_parsed := _try_parse_dual_threshold(text, low)):
+        metric = "dual_threshold"
     elif (
         "dscr" in low
         or "debt service coverage" in low
@@ -871,6 +1092,17 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
         metric = "revenue_minus_capex"
     elif "ebitda" in low and "выручк" in low and ("рентабельн" in low or "скорректирован" in low):
         metric = "ebitda_margin"
+    elif "post-personnel" in low or "после расходов на персонал" in low:
+        metric = "rev_residual_margin"
+        cats: list[str] = []
+        if any(
+            k in low
+            for k in ("оплату труда", "оплата труда", "payroll", "персонал", "фот")
+        ):
+            cats.append(PAYROLL)
+        if "налог" in low or "tax" in low:
+            cats.append(TAX)
+        sub_cats = tuple(cats) or (PAYROLL,)
     elif "вычетом наибольш" in low and "выручк" in low:
         metric = "revenue_minus_max_overhead"
     elif "покрытие расходов на персонал" in low or (
@@ -943,9 +1175,14 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
         "springing_capex_over_revenue",
         "ebitda_over_fixed_overhead",
         "prepay_sweep_dual",
+        "dual_threshold",
+        "rev_residual_margin",
     }
     limit = None
     springing_trigger = None
+    dual_join = None
+    dual_legs: list[DualLeg] = []
+    disclose_idx = 0
     if metric in ratio_metrics and ratios:
         limit = ratios[0]
     elif metric in ratio_metrics and percents:
@@ -1029,6 +1266,12 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
         elif len(ratios) >= 2:
             springing_trigger = ratios[0]
         direction = "min"
+    elif metric == "dual_threshold" and dual_parsed:
+        dual_join, dual_legs, disclose_idx = dual_parsed
+        disc = dual_legs[disclose_idx]
+        limit = disc.limit
+        direction = disc.direction
+        num_cat, den_cat = disc.num_cat, disc.den_cat
 
     trigger_metrics = {
         "springing_leverage",
@@ -1079,6 +1322,10 @@ def _infer_covenant(clause: str, text: str) -> CovenantSpec:
         num_cat=num_cat,
         den_cat=den_cat,
         needs_trigger=needs_trigger or (metric == "springing_leverage" and springing_trigger is None),
+        dual_join=dual_join,
+        dual_legs=dual_legs,
+        disclose_idx=disclose_idx,
+        sub_cats=sub_cats,
     )
 
 

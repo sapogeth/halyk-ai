@@ -63,6 +63,7 @@ RATIO_METRICS = {
     "springing_capex_over_revenue",
     "ebitda_over_fixed_overhead",
     "prepay_sweep_dual",
+    "rev_residual_margin",
 }
 
 
@@ -800,6 +801,60 @@ def evaluate_covenant(
             if lev_cap is not None and lev > lev_cap + 1e-12:
                 breached = True
             return dscr, "BREACH" if breached else "COMPLIANT"
+
+        actual, status = compute(txns)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "dual_threshold" and spec.dual_legs:
+        join = spec.dual_join or "and"
+        legs = spec.dual_legs
+        idx = min(max(int(spec.disclose_idx or 0), 0), len(legs) - 1)
+
+        def eval_leg(leg, ts):
+            sub = CovenantSpec(
+                spec.clause,
+                spec.text,
+                leg.limit,
+                leg.direction,
+                leg.metric,
+                None,
+                leg.num_cat,
+                leg.den_cat,
+            )
+            return evaluate_covenant(
+                sub,
+                ts,
+                group_capex_usd=group_capex_usd,
+                group_leverage=group_leverage,
+                unrestricted_subs=unrestricted_subs,
+                auditor_reclass_ids=auditor_reclass_ids,
+                period=period,
+            )
+
+        def compute(ts):
+            answers = [eval_leg(leg, ts) for leg in legs]
+            if any(a.incomplete or a.status is None or a.actual is None for a in answers):
+                return 0.0, "INCOMPLETE"
+            statuses = [a.status for a in answers]
+            if join == "or":
+                status = "BREACH" if any(s == "BREACH" for s in statuses) else "COMPLIANT"
+            else:
+                status = "BREACH" if all(s == "BREACH" for s in statuses) else "COMPLIANT"
+            return answers[idx].actual, status
+
+        actual, status = compute(txns)
+        if status == "INCOMPLETE":
+            return pack(0.0, "COMPLIANT", None, detail="dual_leg_incomplete", incomplete=True)
+        return pack(actual, status, maybe_evidence(compute, status))
+
+    if metric == "rev_residual_margin":
+        cats = spec.sub_cats or (PAYROLL,)
+
+        def compute(ts):
+            rev = _revenue_pos(ts)
+            deducted = sum(sum_net_expense(ts, c) for c in cats)
+            actual = ((rev - deducted) / rev) if rev else 0.0
+            return actual, st(actual, spec.direction or "min")
 
         actual, status = compute(txns)
         return pack(actual, status, maybe_evidence(compute, status))

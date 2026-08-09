@@ -57,7 +57,7 @@ master_ledger*.csv  →  describe-based categories + USD + related flags
 |---|---|
 | Extract | `pdf-inspector==0.2.6` → `_cache_extract/<stem>.md`. Scans / empty extracts may run local OCR (`pypdfium2` + system tesseract) → `*.ocr.md`. |
 | Classify docs | Header/body heuristics: current loan vs obsolete, KYC, final AUP / auditor notes, interim worksheets, treasury memos, consolidated FS. Filenames are opaque hashes. |
-| Parse | Article 6 / Section / Статья covenants (limits, min/max, springing `$` triggers). KYC ownership + affiliated names. Auditor reclass / exclusions / FX pairs. Interim text: exclusions only, no reclass. |
+| Parse | Article 6 / Section / Статья covenants (limits, min/max, springing `$` triggers, dual AND/OR default tests). KYC ownership + affiliated names. Auditor reclass / exclusions / FX pairs. Interim text: exclusions only, no reclass. |
 | Ledger join | Scenario from letter-led `TXN-<id>-…`. Fiscal year / Q4 from ledger dates (loan covenant-period text if present). Categories from **description** word families (RU / EN / KZ-ish), then auditor reclass. |
 | Evaluate | Metric from covenant wording + adjusted ledger. Unparseable limit, missing springing trigger, unknown metric, or a formula that needs a balance sheet → cell left **INCOMPLETE** (template nulls). |
 | Evidence | Leave-one-out: `evidence_txn_id` only if dropping one `TXN-*` row flips `status`. Otherwise `null`. |

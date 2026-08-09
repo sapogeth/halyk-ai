@@ -79,7 +79,7 @@
       },
       "6.2": {
         "status": "COMPLIANT",
-        "actual": 9153960.8,
+        "actual": 0.69,
         "evidence_txn_id": null
       },
       "6.3": {
@@ -108,7 +108,7 @@
     "F1": {
       "6.1": {
         "status": "BREACH",
-        "actual": 3.66,
+        "actual": 2011943.61,
         "evidence_txn_id": "TXN-F1-0051"
       },
       "6.2": {
@@ -311,9 +311,9 @@
     },
     "J2": {
       "6.1": {
-        "status": "BREACH",
-        "actual": 5.74,
-        "evidence_txn_id": "TXN-J2-0043"
+        "status": "COMPLIANT",
+        "actual": 0.99,
+        "evidence_txn_id": null
       },
       "6.2": {
         "status": "COMPLIANT",
