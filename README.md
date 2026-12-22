@@ -6,7 +6,7 @@ A rule-based agent that reads hashed PDFs + a shared ledger and fills each coven
 
 It is **pdf-inspector + deterministic rules**, not an LLM. Same inputs → same file. No model API key.
 
-Public smoke: `scripts/smoke_qa.py` → **36 / 36**. Cells are produced by `run_agent.py`, not hand-edited.
+**Public fixture:** `scripts/smoke_qa.py` scores **36 / 36** with the local scorer. This measures the checked-in dataset. The challenge ranking and private-set result are separate. `run_agent.py` generates the cells.
 
 **Jury:** score the uploaded `submission.json` in this repo (last `--dataset` run). Cloning and running the public example with `--out submission.json` overwrites that file with the public 36-cell set. Use `--out /tmp/public.json` for a local public check.
 
@@ -105,7 +105,9 @@ master_ledger*.csv  →  describe-based categories + USD + related flags
 ## How to run
 
 ```bash
-python3 -m pip install -r requirements.txt
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
 
 # Public pack (in repo). Write elsewhere so you do not clobber the tracked jury file.
 PYTHONPATH=. python3 run_agent.py \
@@ -137,7 +139,7 @@ PYTHONPATH=. python3 run_agent.py \
   --dataset /path/to/unpacked-private \
   --out submission.json \
   --team sapogeth \
-  --email izhaisenbaev@gmail.com
+  --email engineer@example.com
 ```
 
 Expect `documents/*.pdf`, a ledger CSV, and `submission_template.json`. There is no `ground_truth.json` — do not `--score`. Read stderr: `Result: OK` vs `INCOMPLETE`. Do not paste answers from another model.
